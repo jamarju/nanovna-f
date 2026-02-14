@@ -5,7 +5,8 @@ const DEFAULT_OPTIONS = {
   dataBits: 8,
   stopBits: 1,
   parity: "none",
-  flowControl: "none"
+  flowControl: "none",
+  bufferSize: 1048576
 };
 
 function isRecoverableReadError(error) {
@@ -32,6 +33,12 @@ export class WebSerialTransport {
     this.decoder = new TextDecoder();
     this.textDecodingEnabled = true;
     this.lineEnding = options.lineEnding ?? "\r";
+    this.binarySink = null;
+    this.binaryBatch = [];
+    this.binaryBatchBytes = 0;
+    this.binaryFlushTimer = null;
+    this.binaryFlushMs = 12;
+    this.binaryFlushBytes = 65536;
   }
 
   static supported() {
@@ -68,6 +75,7 @@ export class WebSerialTransport {
 
   async close() {
     this.readLoopActive = false;
+    this.clearBinarySink();
     await this.safeCancelReader();
     await this.safeReleaseWriter();
     if (this.port) {
@@ -87,6 +95,59 @@ export class WebSerialTransport {
     this.textDecodingEnabled = Boolean(enabled);
     // Reset decoder state when toggling modes so binary bytes do not contaminate text decode.
     this.decoder = new TextDecoder();
+  }
+
+  setBinarySink(handler, options = {}) {
+    this.binarySink = typeof handler === "function" ? handler : null;
+    this.binaryFlushMs = Number.isFinite(options.flushMs) ? Math.max(0, Math.round(options.flushMs)) : 12;
+    this.binaryFlushBytes = Number.isFinite(options.flushBytes) ? Math.max(256, Math.round(options.flushBytes)) : 65536;
+    this.flushBinaryBatch();
+  }
+
+  clearBinarySink() {
+    this.flushBinaryBatch();
+    this.binarySink = null;
+  }
+
+  enqueueBinaryChunk(chunk) {
+    if (!this.binarySink || !chunk?.length) {
+      return false;
+    }
+    const copy = chunk.slice();
+    this.binaryBatch.push(copy);
+    this.binaryBatchBytes += copy.length;
+    if (this.binaryBatchBytes >= this.binaryFlushBytes) {
+      this.flushBinaryBatch();
+      return true;
+    }
+    if (!this.binaryFlushTimer) {
+      this.binaryFlushTimer = setTimeout(() => this.flushBinaryBatch(), this.binaryFlushMs);
+    }
+    return true;
+  }
+
+  flushBinaryBatch() {
+    if (this.binaryFlushTimer) {
+      clearTimeout(this.binaryFlushTimer);
+      this.binaryFlushTimer = null;
+    }
+    if (!this.binarySink) {
+      this.binaryBatch = [];
+      this.binaryBatchBytes = 0;
+      return;
+    }
+    if (!this.binaryBatchBytes || !this.binaryBatch.length) {
+      return;
+    }
+    const merged = new Uint8Array(this.binaryBatchBytes);
+    let offset = 0;
+    for (const part of this.binaryBatch) {
+      merged.set(part, offset);
+      offset += part.length;
+    }
+    this.binaryBatch = [];
+    this.binaryBatchBytes = 0;
+    this.binarySink(merged);
   }
 
   async writeRaw(bytes) {
@@ -137,6 +198,10 @@ export class WebSerialTransport {
         if (!value) {
           continue;
         }
+        if (this.binarySink) {
+          this.enqueueBinaryChunk(value);
+          continue;
+        }
         const text = this.textDecodingEnabled
           ? this.decoder.decode(value, { stream: true })
           : "";
@@ -145,17 +210,37 @@ export class WebSerialTransport {
           text
         });
       } catch (error) {
-        this.emitter.emit("error", error);
         if (isRecoverableReadError(error) && this.readLoopActive && this.reader) {
-          await new Promise((resolve) => setTimeout(resolve, 40));
+          await this.recoverReader();
+          await new Promise((resolve) => setTimeout(resolve, 25));
           continue;
         }
+        this.emitter.emit("error", error);
         break;
       }
     }
 
     if (this.readLoopActive) {
       this.emitter.emit("disconnect");
+    }
+  }
+
+  async recoverReader() {
+    if (!this.port?.readable) {
+      return;
+    }
+    const prev = this.reader;
+    this.reader = null;
+    if (prev) {
+      try {
+        prev.releaseLock();
+      } catch {
+      }
+    }
+    try {
+      this.reader = this.port.readable.getReader();
+    } catch {
+      this.reader = null;
     }
   }
 }

@@ -48,6 +48,10 @@ function splitIntoChunks(bytes, rand, minSize = 1, maxSize = 512) {
   return chunks;
 }
 
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 function splitAtOffsets(bytes, offsets = []) {
   const sorted = [...offsets]
     .map((v) => Math.max(0, Math.min(bytes.length, Number(v) || 0)))
@@ -98,6 +102,12 @@ class ReplayTransport {
     this.dataHandler = null;
     this.decoder = new TextDecoder();
     this.textDecodingEnabled = true;
+    this.binarySink = null;
+    this.binaryBatch = [];
+    this.binaryBatchBytes = 0;
+    this.binaryFlushTimer = null;
+    this.binaryFlushMs = 8;
+    this.binaryFlushBytes = 16384;
   }
 
   onData(handler) {
@@ -107,6 +117,59 @@ class ReplayTransport {
   setTextDecodingEnabled(enabled) {
     this.textDecodingEnabled = Boolean(enabled);
     this.decoder = new TextDecoder();
+  }
+
+  setBinarySink(handler, options = {}) {
+    this.binarySink = typeof handler === "function" ? handler : null;
+    this.binaryFlushMs = Number.isFinite(options.flushMs) ? Math.max(0, Math.round(options.flushMs)) : 8;
+    this.binaryFlushBytes = Number.isFinite(options.flushBytes) ? Math.max(256, Math.round(options.flushBytes)) : 16384;
+    this.flushBinaryBatch();
+  }
+
+  clearBinarySink() {
+    this.flushBinaryBatch();
+    this.binarySink = null;
+  }
+
+  enqueueBinaryChunk(chunk) {
+    if (!this.binarySink || !chunk?.length) {
+      return false;
+    }
+    const copy = chunk.slice();
+    this.binaryBatch.push(copy);
+    this.binaryBatchBytes += copy.length;
+    if (this.binaryBatchBytes >= this.binaryFlushBytes) {
+      this.flushBinaryBatch();
+      return true;
+    }
+    if (!this.binaryFlushTimer) {
+      this.binaryFlushTimer = setTimeout(() => this.flushBinaryBatch(), this.binaryFlushMs);
+    }
+    return true;
+  }
+
+  flushBinaryBatch() {
+    if (this.binaryFlushTimer) {
+      clearTimeout(this.binaryFlushTimer);
+      this.binaryFlushTimer = null;
+    }
+    if (!this.binarySink) {
+      this.binaryBatch = [];
+      this.binaryBatchBytes = 0;
+      return;
+    }
+    if (!this.binaryBatchBytes || !this.binaryBatch.length) {
+      return;
+    }
+    const merged = new Uint8Array(this.binaryBatchBytes);
+    let offset = 0;
+    for (const part of this.binaryBatch) {
+      merged.set(part, offset);
+      offset += part.length;
+    }
+    this.binaryBatch = [];
+    this.binaryBatchBytes = 0;
+    this.binarySink(merged);
   }
 
   async writeLine(line) {
@@ -128,12 +191,18 @@ class ReplayTransport {
       return;
     }
     const chunks = plan.chunks ?? [plan.payload];
+    const chunkDelayMs = Number.isFinite(plan.chunkDelayMs) ? Math.max(0, plan.chunkDelayMs) : 0;
     for (let i = 0; i < chunks.length; i += 1) {
       this.emitData(chunks[i]);
+      if (chunkDelayMs > 0) {
+        await sleep(chunkDelayMs);
+        continue;
+      }
       if ((i % 32) === 0) {
         await Promise.resolve();
       }
     }
+    this.flushBinaryBatch();
   }
 
   async emitAscii(text) {
@@ -143,6 +212,10 @@ class ReplayTransport {
 
   emitData(bytes) {
     if (!this.dataHandler) {
+      return;
+    }
+    if (this.binarySink) {
+      this.enqueueBinaryChunk(bytes);
       return;
     }
     const text = this.textDecodingEnabled ? this.decoder.decode(bytes, { stream: true }) : "";
@@ -216,6 +289,17 @@ async function main() {
       name: "prompt without trailing space",
       plans: [
         { type: "bytes", payload: fullPayloadNoSpacePrompt, chunks: splitIntoChunks(fullPayloadNoSpacePrompt, rand, 1, 220) }
+      ]
+    },
+    {
+      name: "paced stream near real transfer timing",
+      plans: [
+        {
+          type: "bytes",
+          payload: fullPayload,
+          chunks: splitIntoChunks(fullPayload, rand, 3000, 6000),
+          chunkDelayMs: 6
+        }
       ]
     },
     {

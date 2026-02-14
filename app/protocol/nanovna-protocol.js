@@ -433,6 +433,12 @@ export class NanoVnaProtocol {
     const prevIdle = this.idleMs;
     this.idleMs = idleMs;
     this.transport.setTextDecodingEnabled(false);
+    if (typeof this.transport.setBinarySink === "function") {
+      this.transport.setBinarySink(
+        (bytes) => this.onPacket({ bytes, text: "" }),
+        { flushMs: 12, flushBytes: 65536 }
+      );
+    }
 
     try {
       const rawBytes = await new Promise((resolve, reject) => {
@@ -486,6 +492,9 @@ export class NanoVnaProtocol {
       };
     } finally {
       this.idleMs = prevIdle;
+      if (typeof this.transport.clearBinarySink === "function") {
+        this.transport.clearBinarySink();
+      }
       this.transport.setTextDecodingEnabled(true);
     }
   }
@@ -613,6 +622,8 @@ export class NanoVnaProtocol {
 
   async captureScreenshot() {
     const FRAME_BYTES = 800 * 480 * 2;
+    const CAPTURE_TIMEOUT_MS = 6_000;
+    const CAPTURE_IDLE_MS = 220;
     const attempts = [];
     const maxAttempts = 3;
     await this.ensurePrompt(1_200);
@@ -621,11 +632,10 @@ export class NanoVnaProtocol {
       let transfer;
       try {
         transfer = await this.execBinary("capture", {
-          timeoutMs: 30_000,
-          idleMs: 500,
-          minBytes: FRAME_BYTES,
-          promptMinBytes: FRAME_BYTES + 9,
-          stopOnPrompt: true
+          timeoutMs: CAPTURE_TIMEOUT_MS,
+          idleMs: CAPTURE_IDLE_MS,
+          minBytes: 0,
+          stopOnPrompt: false
         });
       } catch (error) {
         const stats = this.lastBinaryTransfer;
