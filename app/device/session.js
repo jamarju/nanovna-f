@@ -14,10 +14,22 @@ const DEFAULT_STATE = {
   calibration: {
     active: false,
     slot: null,
-    completedSteps: []
+    completedSteps: [],
+    statusText: "",
+    terms: {
+      Es: false,
+      Er: false,
+      Et: false,
+      applied: false
+    }
   },
   display: {
     edelayPs: 0
+  },
+  power: {
+    voltageV: null,
+    timestamp: 0,
+    rawLine: ""
   },
   acquisitionPaused: false,
   traceFrame: {
@@ -26,6 +38,7 @@ const DEFAULT_STATE = {
     timestamp: 0
   },
   captureDiagnostics: null,
+  backgroundPollingSuppressed: false,
   error: null
 };
 
@@ -36,7 +49,10 @@ export class DeviceSession {
     this.transport = new WebSerialTransport();
     this.protocol = new NanoVnaProtocol(this.transport);
     this.queue = Promise.resolve();
-    this.poller = null;
+    this.pollTimer = null;
+    this.pollIntervalMs = 600;
+    this.pollingEnabled = false;
+    this.pollInFlight = false;
 
     this.transport.onError((error) => this.updateState({ error: error.message }));
     this.transport.onDisconnect(() => {
@@ -69,6 +85,10 @@ export class DeviceSession {
       display: {
         ...this.state.display,
         ...(partial.display ?? {})
+      },
+      power: {
+        ...this.state.power,
+        ...(partial.power ?? {})
       },
       traceFrame: {
         ...this.state.traceFrame,
@@ -105,13 +125,55 @@ export class DeviceSession {
       const edelayPs = capabilities.edelay
         ? await this.protocol.getElectricalDelay()
         : this.state.display.edelayPs;
+      let calibration = this.state.calibration;
+      if (capabilities.cal) {
+        try {
+          const status = await this.protocol.getCalibrationStatus();
+          calibration = {
+            ...calibration,
+            active: status.completedSteps.length > 0,
+            completedSteps: status.completedSteps,
+            statusText: status.statusText,
+            terms: status.terms ?? calibration.terms
+          };
+        } catch {
+        }
+      }
+      let power = this.state.power;
+      if (capabilities.vbat) {
+        try {
+          const battery = await this.protocol.getBatteryVoltage();
+          if (Number.isFinite(battery?.voltageV)) {
+            power = {
+              voltageV: battery.voltageV,
+              rawLine: battery.rawLine ?? "",
+              timestamp: Date.now()
+            };
+          }
+        } catch {
+        }
+      }
+      let traceFrame = this.state.traceFrame;
+      if (capabilities.data) {
+        try {
+          const trace = await this.protocol.readTrace(sweep);
+          traceFrame = {
+            ...trace,
+            timestamp: Date.now()
+          };
+        } catch {
+        }
+      }
 
       this.updateState({
         connection: "connected",
         deviceInfo: info,
         capabilities,
         sweep,
+        calibration,
         display: { edelayPs },
+        power,
+        traceFrame,
         error: null
       });
 
@@ -125,38 +187,122 @@ export class DeviceSession {
     this.updateState({ connection: "disconnected", captureDiagnostics: null });
   }
 
-  startPolling(intervalMs = 600) {
+  startPolling(intervalMs = this.pollIntervalMs) {
+    if (this.state.backgroundPollingSuppressed) {
+      this.stopPolling();
+      return;
+    }
+    const normalizedInterval = Number.isFinite(intervalMs)
+      ? Math.max(150, Math.round(intervalMs))
+      : 600;
     this.stopPolling();
-    this.poller = setInterval(() => {
-      if (this.state.connection !== "connected") {
+    this.pollIntervalMs = normalizedInterval;
+    this.pollingEnabled = true;
+    this.scheduleNextPoll(0);
+  }
+
+  scheduleNextPoll(delayMs = this.pollIntervalMs) {
+    if (!this.pollingEnabled || this.state.backgroundPollingSuppressed) {
+      return;
+    }
+    const waitMs = Math.max(0, Math.round(delayMs));
+    this.pollTimer = setTimeout(async () => {
+      this.pollTimer = null;
+      if (!this.pollingEnabled || this.state.connection !== "connected") {
         return;
       }
-      this.pollTrace();
-    }, intervalMs);
+      await this.pollTrace();
+      const nextDelay = Math.max(120, this.pollIntervalMs);
+      this.scheduleNextPoll(nextDelay);
+    }, waitMs);
   }
 
   stopPolling() {
-    if (this.poller) {
-      clearInterval(this.poller);
-      this.poller = null;
+    this.pollingEnabled = false;
+    if (this.pollTimer) {
+      clearTimeout(this.pollTimer);
+      this.pollTimer = null;
     }
   }
 
   async pollTrace() {
-    if (!this.state.capabilities.data) {
+    if (this.state.backgroundPollingSuppressed) {
       return;
     }
+    const caps = this.state.capabilities ?? {};
+    if (this.pollInFlight || (!caps.data && !caps.vbat && !caps.sweep && !caps.edelay && !caps.cal)) {
+      return;
+    }
+    this.pollInFlight = true;
     try {
       await this.enqueue(async () => {
-        const trace = await this.protocol.readTrace(this.state.sweep);
-        this.updateState({
-          traceFrame: {
-            ...trace,
-            timestamp: Date.now()
+        const partial = {};
+        const now = Date.now();
+        let sweep = this.state.sweep;
+
+        if (caps.sweep) {
+          try {
+            const currentSweep = await this.protocol.getSweepConfig();
+            partial.sweep = currentSweep;
+            sweep = currentSweep;
+          } catch {
           }
-        });
+        }
+
+        if (caps.edelay) {
+          try {
+            const edelayPs = await this.protocol.getElectricalDelay();
+            if (Number.isFinite(edelayPs)) {
+              partial.display = { edelayPs: Math.round(edelayPs) };
+            }
+          } catch {
+          }
+        }
+
+        if (caps.cal) {
+          const status = await this.readCalibrationStatus();
+          if (status) {
+            partial.calibration = {
+              active: status.completedSteps.length > 0,
+              completedSteps: status.completedSteps,
+              statusText: status.statusText,
+              terms: status.terms ?? this.state.calibration.terms
+            };
+          }
+        }
+
+        if (caps.vbat) {
+          try {
+            const battery = await this.protocol.getBatteryVoltage();
+            if (Number.isFinite(battery?.voltageV)) {
+              partial.power = {
+                voltageV: battery.voltageV,
+                rawLine: battery.rawLine ?? "",
+                timestamp: now
+              };
+            }
+          } catch {
+          }
+        }
+
+        if (caps.data && !this.state.acquisitionPaused) {
+          try {
+            const trace = await this.protocol.readTrace(sweep);
+            partial.traceFrame = {
+              ...trace,
+              timestamp: now
+            };
+          } catch {
+          }
+        }
+
+        if (Object.keys(partial).length > 0) {
+          this.updateState(partial);
+        }
       });
     } catch {
+    } finally {
+      this.pollInFlight = false;
     }
   }
 
@@ -170,12 +316,14 @@ export class DeviceSession {
   async runCalibrationStep(step) {
     return this.enqueue(async () => {
       await this.protocol.runCalibrationStep(step);
-      const completed = new Set(this.state.calibration.completedSteps);
-      completed.add(step);
+      const status = await this.waitForCalibrationStep(step);
+      const completed = new Set(status?.completedSteps ?? this.state.calibration.completedSteps);
       this.updateState({
         calibration: {
-          active: true,
-          completedSteps: [...completed]
+          active: completed.size > 0,
+          completedSteps: [...completed],
+          statusText: status?.statusText ?? this.state.calibration.statusText,
+          terms: status?.terms ?? this.state.calibration.terms
         }
       });
     });
@@ -185,7 +333,16 @@ export class DeviceSession {
     return this.enqueue(async () => {
       await this.protocol.saveCal(slot);
       const sweep = await this.protocol.getSweepConfigFromFrequencies() ?? await this.protocol.getSweepConfig();
-      this.updateState({ calibration: { slot, active: true } });
+      const status = await this.readCalibrationStatus();
+      this.updateState({
+        calibration: {
+          slot,
+          active: (status?.completedSteps?.length ?? this.state.calibration.completedSteps.length) > 0,
+          completedSteps: status?.completedSteps ?? this.state.calibration.completedSteps,
+          statusText: status?.statusText ?? this.state.calibration.statusText,
+          terms: status?.terms ?? this.state.calibration.terms
+        }
+      });
       this.updateState({ sweep });
     });
   }
@@ -194,7 +351,16 @@ export class DeviceSession {
     return this.enqueue(async () => {
       await this.protocol.recallCal(slot);
       const sweep = await this.protocol.getSweepConfigFromFrequencies() ?? await this.protocol.getSweepConfig();
-      this.updateState({ calibration: { slot, active: true } });
+      const status = await this.readCalibrationStatus();
+      this.updateState({
+        calibration: {
+          slot,
+          active: (status?.completedSteps?.length ?? this.state.calibration.completedSteps.length) > 0,
+          completedSteps: status?.completedSteps ?? this.state.calibration.completedSteps,
+          statusText: status?.statusText ?? this.state.calibration.statusText,
+          terms: status?.terms ?? this.state.calibration.terms
+        }
+      });
       this.updateState({ sweep });
     });
   }
@@ -202,11 +368,19 @@ export class DeviceSession {
   async clearCalibration() {
     return this.enqueue(async () => {
       await this.protocol.clearCal();
+      const status = await this.readCalibrationStatus();
       this.updateState({
         calibration: {
-          active: false,
+          active: status?.completedSteps?.length > 0,
           slot: null,
-          completedSteps: []
+          completedSteps: status?.completedSteps ?? [],
+          statusText: status?.statusText ?? "",
+          terms: status?.terms ?? {
+            Es: false,
+            Er: false,
+            Et: false,
+            applied: false
+          }
         }
       });
     });
@@ -247,7 +421,6 @@ export class DeviceSession {
   async pauseAcquisition() {
     return this.enqueue(async () => {
       await this.protocol.pauseDevice();
-      this.stopPolling();
       this.updateState({ acquisitionPaused: true });
     });
   }
@@ -255,9 +428,6 @@ export class DeviceSession {
   async resumeAcquisition() {
     return this.enqueue(async () => {
       await this.protocol.resumeDevice();
-      if (this.state.connection === "connected") {
-        this.startPolling();
-      }
       this.updateState({ acquisitionPaused: false });
     });
   }
@@ -267,7 +437,7 @@ export class DeviceSession {
   }
 
   async runWithPollingPaused(action) {
-    const shouldResume = Boolean(this.poller);
+    const shouldResume = this.pollingEnabled;
     if (shouldResume) {
       this.stopPolling();
     }
@@ -277,6 +447,37 @@ export class DeviceSession {
       if (shouldResume && this.state.connection === "connected") {
         this.startPolling();
       }
+    }
+  }
+
+  async readCalibrationStatus() {
+    try {
+      return await this.protocol.getCalibrationStatus();
+    } catch {
+      return null;
+    }
+  }
+
+  async waitForCalibrationStep(step, timeoutMs = 12_000) {
+    const status = await this.protocol.getCalibrationStatus({
+      timeoutMs: Math.max(2_000, timeoutMs),
+      allowEmptyOnTimeout: false
+    });
+    return status;
+  }
+
+  setBackgroundPollingSuppressed(suppressed) {
+    const next = Boolean(suppressed);
+    if (next === this.state.backgroundPollingSuppressed) {
+      return;
+    }
+    this.updateState({ backgroundPollingSuppressed: next });
+    if (next) {
+      this.stopPolling();
+      return;
+    }
+    if (this.state.connection === "connected") {
+      this.startPolling();
     }
   }
 }

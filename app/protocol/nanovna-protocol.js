@@ -122,7 +122,59 @@ function parseCapabilities(lines) {
     recall: has("recall"),
     trace: has("trace"),
     marker: has("marker"),
-    edelay: has("edelay")
+    edelay: has("edelay"),
+    vbat: has("vbat")
+  };
+}
+
+function parseCalibrationStatus(lines) {
+  const statusText = lines.join(" ").trim();
+  const normalized = statusText.toLowerCase();
+  const completed = new Set();
+  const hasEs = /\bes\b/.test(normalized);
+  const hasEr = /\ber\b/.test(normalized);
+  const hasEt = /\bet\b/.test(normalized);
+  const applied = /cal['’]?ed/.test(normalized);
+
+  if (/\bopen\b/.test(normalized)) {
+    completed.add("open");
+  }
+  if (/\bshort\b/.test(normalized)) {
+    completed.add("short");
+  }
+  if (/\bload\b/.test(normalized)) {
+    completed.add("load");
+  }
+  if (/\bisoln\b/.test(normalized) || /\bisolation\b/.test(normalized)) {
+    completed.add("isoln");
+  }
+  if (/\bthru\b/.test(normalized)) {
+    completed.add("thru");
+  }
+
+  // Infer captured standards from solved terms:
+  // Es implies OSL reflection standards were available.
+  if (hasEs) {
+    completed.add("open");
+    completed.add("short");
+    completed.add("load");
+  }
+  // Et implies thru step was available.
+  if (hasEt) {
+    completed.add("thru");
+  }
+  if (applied) {
+    completed.add("done");
+  }
+  return {
+    statusText,
+    completedSteps: [...completed],
+    terms: {
+      Es: hasEs,
+      Er: hasEr,
+      Et: hasEt,
+      applied
+    }
   };
 }
 
@@ -189,7 +241,14 @@ export class NanoVnaProtocol {
       return;
     }
 
-    this.armIdleTimer();
+    if (this.pending.waitForResponseLine && this.hasTerminatedResponseLine(this.pending.buffer, this.pending.command)) {
+      this.finalizePending(true, "line");
+      return;
+    }
+
+    if (this.pending.useIdleCompletion !== false) {
+      this.armIdleTimer();
+    }
   }
 
   armIdleTimer() {
@@ -199,6 +258,9 @@ export class NanoVnaProtocol {
     if (this.pending.idleTimer) {
       clearTimeout(this.pending.idleTimer);
     }
+    const idleMs = Number.isFinite(this.pending.idleMs)
+      ? Math.max(20, this.pending.idleMs)
+      : this.idleMs;
     this.pending.idleTimer = setTimeout(() => {
       if (!this.pending) {
         return;
@@ -210,7 +272,7 @@ export class NanoVnaProtocol {
         return;
       }
       this.finalizePending(true, "idle");
-    }, this.idleMs);
+    }, idleMs);
   }
 
   finalizePending(success, stopReason = success ? "complete" : "timeout") {
@@ -281,13 +343,22 @@ export class NanoVnaProtocol {
   }
 
   parseResponseLines(raw, command) {
-    return raw
-      .split(/\r?\n/)
+    return String(raw ?? "")
+      .split(/\r\n|\n|\r/)
       .map((line) => line.replace(/\r/g, "").trimEnd())
       .map((line) => line.replace(/^\s*(?:ch>|shell>|nanovna>)\s*/i, ""))
       .filter((line) => line.trim() !== "")
       .filter((line) => !PROMPT_PATTERN.test(line))
       .filter((line) => line.trim() !== command.trim());
+  }
+
+  hasTerminatedResponseLine(raw, command) {
+    const text = String(raw ?? "");
+    if (!/[\r\n]$/.test(text)) {
+      return false;
+    }
+    const lines = this.parseResponseLines(text, command);
+    return lines.length > 0;
   }
 
   mergeBytes(chunks) {
@@ -383,10 +454,19 @@ export class NanoVnaProtocol {
     }
 
     const cfg = typeof options === "number"
-      ? { timeoutMs: options, allowEmptyOnTimeout: false }
+      ? {
+        timeoutMs: options,
+        allowEmptyOnTimeout: false,
+        idleMs: null,
+        waitForResponseLine: false,
+        useIdleCompletion: true
+      }
       : {
         timeoutMs: options.timeoutMs ?? this.timeoutMs,
-        allowEmptyOnTimeout: options.allowEmptyOnTimeout ?? false
+        allowEmptyOnTimeout: options.allowEmptyOnTimeout ?? false,
+        idleMs: Number.isFinite(options.idleMs) ? options.idleMs : null,
+        waitForResponseLine: options.waitForResponseLine ?? false,
+        useIdleCompletion: options.useIdleCompletion ?? !(options.waitForResponseLine ?? false)
       };
 
     return new Promise((resolve, reject) => {
@@ -395,6 +475,9 @@ export class NanoVnaProtocol {
         command,
         buffer: "",
         bytes: [],
+        idleMs: cfg.idleMs,
+        waitForResponseLine: cfg.waitForResponseLine,
+        useIdleCompletion: cfg.useIdleCompletion,
         resolve,
         reject,
         idleTimer: null,
@@ -581,6 +664,18 @@ export class NanoVnaProtocol {
     return this.exec(`cal ${step}`, { allowEmptyOnTimeout: true });
   }
 
+  async getCalibrationStatus(options = {}) {
+    const timeoutMs = Number.isFinite(options.timeoutMs) ? options.timeoutMs : this.timeoutMs;
+    const allowEmptyOnTimeout = options.allowEmptyOnTimeout ?? true;
+    const lines = await this.exec("cal", {
+      timeoutMs,
+      allowEmptyOnTimeout,
+      waitForResponseLine: true,
+      useIdleCompletion: false
+    });
+    return parseCalibrationStatus(lines);
+  }
+
   async saveCal(slot) {
     await this.exec(`save ${slot}`, { allowEmptyOnTimeout: true });
   }
@@ -606,6 +701,28 @@ export class NanoVnaProtocol {
     const joined = lines.join(" ");
     const numbers = joined.match(/-?\d+(?:\.\d+)?/g) ?? [];
     return parseNumber(numbers[0], 0);
+  }
+
+  async getBatteryVoltage() {
+    const lines = await this.exec("vbat", { allowEmptyOnTimeout: true });
+    const joined = lines.join(" ");
+    const numbers = (joined.match(/-?\d+(?:\.\d+)?/g) ?? [])
+      .map((token) => Number(token))
+      .filter((value) => Number.isFinite(value));
+
+    if (!numbers.length) {
+      return { voltageV: null, rawLine: lines[0] ?? "" };
+    }
+
+    let voltageV = numbers[0];
+    if (voltageV > 100) {
+      voltageV /= 1000;
+    }
+
+    return {
+      voltageV,
+      rawLine: lines[0] ?? joined
+    };
   }
 
   async setElectricalDelay(delayPs) {

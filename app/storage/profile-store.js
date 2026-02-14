@@ -10,6 +10,7 @@ const DEFAULT_PROFILE = {
   slot: 0,
   edelayPs: 0,
   autoMarkers: true,
+  themeMode: "system",
   chartSlots: ["smith", "swr"]
 };
 
