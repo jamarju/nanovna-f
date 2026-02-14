@@ -35,13 +35,17 @@ nanovna-app {
 .app {
   margin: 0 auto;
   padding: 0.55rem;
-  max-width: 1160px;
+  max-width: 100%;
+}
+
+.app-wide {
+  width: 100%;
 }
 
 .header {
   display: flex;
   justify-content: space-between;
-  align-items: end;
+  align-items: start;
   gap: 0.6rem;
   padding: 0.45rem 0.55rem;
 }
@@ -55,6 +59,7 @@ nanovna-app {
 .header-actions {
   display: flex;
   gap: 0.45rem;
+  flex-shrink: 0;
 }
 
 button,
@@ -101,6 +106,24 @@ button.active {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(190px, 1fr));
   gap: 0.5rem;
+}
+
+.workspace {
+  display: grid;
+  grid-template-columns: 340px minmax(0, 1fr);
+  gap: 0.5rem;
+  align-items: start;
+}
+
+.left-panel {
+  display: grid;
+  gap: 0.45rem;
+  overflow: visible;
+  padding-right: 0.2rem;
+}
+
+.right-panel {
+  min-width: 0;
 }
 
 .card {
@@ -165,8 +188,28 @@ select {
 
 .row {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 0.25rem;
+}
+
+.checkbox-line {
+  display: flex;
+  align-items: center;
+  gap: 0.42rem;
+  margin: 0.3rem 0;
+}
+
+input[type="checkbox"] {
+  width: auto;
+  margin: 0;
+  padding: 0;
+}
+
+.recall-buttons {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 0.2rem;
+  margin-top: 0.28rem;
 }
 
 .diag-row {
@@ -185,15 +228,79 @@ select {
   color: #c6def1;
   min-height: 130px;
   max-height: 240px;
-  overflow: auto;
+  overflow-y: auto;
+  overflow-x: hidden;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
   padding: 0.5rem;
   font: 11px/1.35 ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.comm-output {
+  display: block;
+  min-height: 220px;
+  max-height: 320px;
+}
+
+.comm-line {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.comm-line.tx {
+  color: #8ee79f;
+}
+
+.comm-line.rx {
+  color: #7dc7ff;
+}
+
+.comms-head {
+  display: grid;
+  grid-template-columns: 1fr auto auto;
+  gap: 0.35rem;
+  align-items: center;
+}
+
+.comms-head h2 {
+  margin: 0;
 }
 
 .charts {
   display: grid;
   gap: 0.5rem;
-  margin-top: 0.5rem;
+  margin-top: 0;
+}
+
+.chart-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.5rem;
+  margin-bottom: 0.5rem;
+}
+
+.slot-head {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  gap: 0.35rem;
+  align-items: end;
+}
+
+.slot-placeholder {
+  border: 1px dashed #356c89;
+  border-radius: 10px;
+  min-height: 220px;
+  display: grid;
+  place-content: center;
+  gap: 0.4rem;
+  text-align: center;
+  color: #a2c4da;
+}
+
+.slot-placeholder .plus {
+  font-size: 2rem;
+  line-height: 1;
+  color: #78bddf;
 }
 
 .chart-card canvas {
@@ -204,7 +311,40 @@ select {
   background: #06121c;
 }
 
+.chart-card {
+  position: relative;
+}
+
+.chart-tooltip {
+  position: absolute;
+  pointer-events: none;
+  z-index: 4;
+  background: rgba(4, 14, 22, 0.92);
+  border: 1px solid #2a617e;
+  border-radius: 8px;
+  padding: 0.4rem 0.55rem;
+  color: #d8ecfb;
+  font: 18px/1.25 ui-monospace, SFMono-Regular, Menlo, monospace;
+  max-width: 340px;
+}
+
+.chart-tooltip.hidden {
+  display: none;
+}
+
 @media (max-width: 740px) {
+  .workspace {
+    grid-template-columns: 1fr;
+  }
+
+  .chart-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .left-panel {
+    overflow: visible;
+  }
+
   .header {
     flex-direction: column;
     align-items: stretch;

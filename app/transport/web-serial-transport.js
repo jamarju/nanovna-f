@@ -8,6 +8,20 @@ const DEFAULT_OPTIONS = {
   flowControl: "none"
 };
 
+function isRecoverableReadError(error) {
+  const message = String(error?.message ?? error ?? "").toLowerCase();
+  if (!message) {
+    return false;
+  }
+  if (message.includes("break")) {
+    return true;
+  }
+  if (message.includes("error 5") || message.includes("code 5")) {
+    return true;
+  }
+  return false;
+}
+
 export class WebSerialTransport {
   constructor(options = {}) {
     this.emitter = new Emitter();
@@ -16,6 +30,7 @@ export class WebSerialTransport {
     this.writer = null;
     this.readLoopActive = false;
     this.decoder = new TextDecoder();
+    this.textDecodingEnabled = true;
     this.lineEnding = options.lineEnding ?? "\r";
   }
 
@@ -68,6 +83,12 @@ export class WebSerialTransport {
     return Boolean(this.port?.readable && this.port?.writable);
   }
 
+  setTextDecodingEnabled(enabled) {
+    this.textDecodingEnabled = Boolean(enabled);
+    // Reset decoder state when toggling modes so binary bytes do not contaminate text decode.
+    this.decoder = new TextDecoder();
+  }
+
   async writeRaw(bytes) {
     if (!this.writer) {
       throw new Error("Serial writer is not available");
@@ -116,12 +137,19 @@ export class WebSerialTransport {
         if (!value) {
           continue;
         }
+        const text = this.textDecodingEnabled
+          ? this.decoder.decode(value, { stream: true })
+          : "";
         this.emitter.emit("data", {
           bytes: value,
-          text: this.decoder.decode(value, { stream: true })
+          text
         });
       } catch (error) {
         this.emitter.emit("error", error);
+        if (isRecoverableReadError(error) && this.readLoopActive && this.reader) {
+          await new Promise((resolve) => setTimeout(resolve, 40));
+          continue;
+        }
         break;
       }
     }

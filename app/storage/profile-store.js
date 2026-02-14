@@ -4,10 +4,13 @@ const DEFAULT_PROFILE = {
   sweep: {
     startHz: 1_000_000,
     stopHz: 900_000_000,
-    points: 101
+    points: 301
   },
   traceFormat: "logmag",
-  slot: 0
+  slot: 0,
+  edelayPs: 0,
+  autoMarkers: true,
+  chartSlots: ["smith", "swr"]
 };
 
 export function loadProfile() {

@@ -16,11 +16,16 @@ const DEFAULT_STATE = {
     slot: null,
     completedSteps: []
   },
+  display: {
+    edelayPs: 0
+  },
+  acquisitionPaused: false,
   traceFrame: {
     frequencies: [],
     samples: [],
     timestamp: 0
   },
+  captureDiagnostics: null,
   error: null
 };
 
@@ -45,6 +50,10 @@ export class DeviceSession {
     return this.emitter.on("state", handler);
   }
 
+  onComm(handler) {
+    return this.protocol.onComm(handler);
+  }
+
   updateState(partial) {
     this.state = {
       ...this.state,
@@ -56,6 +65,10 @@ export class DeviceSession {
       calibration: {
         ...this.state.calibration,
         ...(partial.calibration ?? {})
+      },
+      display: {
+        ...this.state.display,
+        ...(partial.display ?? {})
       },
       traceFrame: {
         ...this.state.traceFrame,
@@ -89,12 +102,16 @@ export class DeviceSession {
       const sweep = capabilities.sweep
         ? await this.protocol.getSweepConfig()
         : this.state.sweep;
+      const edelayPs = capabilities.edelay
+        ? await this.protocol.getElectricalDelay()
+        : this.state.display.edelayPs;
 
       this.updateState({
         connection: "connected",
         deviceInfo: info,
         capabilities,
         sweep,
+        display: { edelayPs },
         error: null
       });
 
@@ -105,7 +122,7 @@ export class DeviceSession {
   async disconnect() {
     this.stopPolling();
     await this.transport.close();
-    this.updateState({ connection: "disconnected" });
+    this.updateState({ connection: "disconnected", captureDiagnostics: null });
   }
 
   startPolling(intervalMs = 600) {
@@ -167,7 +184,7 @@ export class DeviceSession {
   async saveCalibration(slot) {
     return this.enqueue(async () => {
       await this.protocol.saveCal(slot);
-      const sweep = await this.protocol.getSweepConfig();
+      const sweep = await this.protocol.getSweepConfigFromFrequencies() ?? await this.protocol.getSweepConfig();
       this.updateState({ calibration: { slot, active: true } });
       this.updateState({ sweep });
     });
@@ -176,7 +193,7 @@ export class DeviceSession {
   async recallCalibration(slot) {
     return this.enqueue(async () => {
       await this.protocol.recallCal(slot);
-      const sweep = await this.protocol.getSweepConfig();
+      const sweep = await this.protocol.getSweepConfigFromFrequencies() ?? await this.protocol.getSweepConfig();
       this.updateState({ calibration: { slot, active: true } });
       this.updateState({ sweep });
     });
@@ -207,8 +224,42 @@ export class DeviceSession {
     });
   }
 
+  async setElectricalDelay(delayPs) {
+    return this.enqueue(async () => {
+      await this.protocol.setElectricalDelay(delayPs);
+      this.updateState({ display: { edelayPs: delayPs } });
+    });
+  }
+
   async captureScreenshot() {
-    return this.runWithPollingPaused(async () => this.enqueue(async () => this.protocol.captureScreenshot()));
+    return this.runWithPollingPaused(async () => this.enqueue(async () => {
+      try {
+        const capture = await this.protocol.captureScreenshot();
+        this.updateState({ captureDiagnostics: capture.diagnostics });
+        return capture.blob;
+      } catch (error) {
+        this.updateState({ captureDiagnostics: this.protocol.getLastCaptureDiagnostics() });
+        throw error;
+      }
+    }));
+  }
+
+  async pauseAcquisition() {
+    return this.enqueue(async () => {
+      await this.protocol.pauseDevice();
+      this.stopPolling();
+      this.updateState({ acquisitionPaused: true });
+    });
+  }
+
+  async resumeAcquisition() {
+    return this.enqueue(async () => {
+      await this.protocol.resumeDevice();
+      if (this.state.connection === "connected") {
+        this.startPolling();
+      }
+      this.updateState({ acquisitionPaused: false });
+    });
   }
 
   async runRawCommand(command, timeoutMs) {
