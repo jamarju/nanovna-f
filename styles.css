@@ -271,6 +271,7 @@ button.active {
   gap: 0.5rem;
   align-items: start;
   margin-top: 0.18rem;
+  position: relative;
 }
 
 .left-panel {
@@ -278,10 +279,14 @@ button.active {
   gap: 0.45rem;
   overflow: visible;
   padding-right: 0.2rem;
+  position: relative;
+  z-index: 40;
 }
 
 .right-panel {
   min-width: 0;
+  position: relative;
+  z-index: 10;
 }
 
 .card {
@@ -298,6 +303,68 @@ button.active {
   color: var(--heading);
   letter-spacing: 0.06em;
   text-transform: uppercase;
+}
+
+.card-title-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.4rem;
+}
+
+.inline-help-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  z-index: 2200;
+}
+
+.inline-help-icon {
+  width: 20px;
+  min-width: 20px;
+  height: 20px;
+  min-height: 20px;
+  padding: 0;
+  border-radius: 999px;
+  border: 1px solid var(--button-secondary-border);
+  background: var(--button-secondary-bg);
+  color: var(--text);
+  font-size: 0.72rem;
+  font-weight: 700;
+  line-height: 1;
+}
+
+.inline-help-icon:focus-visible,
+.inline-help-icon:hover {
+  border-color: var(--accent-2);
+}
+
+.inline-help-tooltip {
+  position: absolute;
+  top: -0.22rem;
+  left: calc(100% + 0.5rem);
+  z-index: 2300;
+  display: none;
+  width: min(540px, 72vw);
+  max-height: min(72vh, 620px);
+  overflow: auto;
+  padding: 0.62rem 0.72rem;
+  border-radius: 10px;
+  border: 1px solid var(--tooltip-border);
+  background: var(--tooltip-bg);
+  color: var(--tooltip-text);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.35);
+  font-size: 0.82rem;
+  line-height: 1.36;
+  letter-spacing: normal;
+  text-transform: none;
+  white-space: pre-line;
+}
+
+.inline-help-wrap:hover .inline-help-tooltip,
+.inline-help-wrap:focus-within .inline-help-tooltip,
+.inline-help-wrap.open .inline-help-tooltip {
+  display: block;
 }
 
 .debug-only {
@@ -383,9 +450,19 @@ select {
   width: 100%;
 }
 
+#connect-toggle {
+  width: 100%;
+  margin-bottom: 0.25rem;
+}
+
+#single-scan-btn,
 #shot-btn,
 #cal-clear {
   width: 100%;
+}
+
+#single-scan-btn {
+  margin-top: 0;
 }
 
 #shot-btn {
@@ -393,6 +470,10 @@ select {
 }
 
 #cal-clear {
+  margin-bottom: 0.3rem;
+}
+
+#cal-capture-note {
   margin-bottom: 0.3rem;
 }
 
@@ -425,10 +506,6 @@ select {
   margin: 0.3rem 0;
 }
 
-.diag-toggle {
-  margin: 0.32rem 0 0.18rem;
-}
-
 input[type="checkbox"] {
   width: auto;
   height: auto;
@@ -439,14 +516,14 @@ input[type="checkbox"] {
 
 .recall-buttons {
   display: grid;
-  grid-template-columns: repeat(6, minmax(0, 1fr));
+  grid-template-columns: repeat(7, minmax(0, 1fr));
   gap: 0.2rem;
   margin-top: 0.28rem;
 }
 
 .save-slot-buttons {
   display: grid;
-  grid-template-columns: repeat(6, minmax(0, 1fr));
+  grid-template-columns: repeat(7, minmax(0, 1fr));
   gap: 0.2rem;
   margin-bottom: 0.25rem;
 }
@@ -518,7 +595,25 @@ input[type="checkbox"] {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+  width: auto;
+  min-width: 0;
+}
+
+.record-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0.35rem;
   width: 100%;
+  min-width: 0;
+}
+
+.record-date {
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  flex: none;
 }
 
 .record-meta {
@@ -538,7 +633,11 @@ input[type="checkbox"] {
 }
 
 .diag-row {
-  grid-template-columns: minmax(0, 1fr) auto auto;
+  grid-template-columns: minmax(0, 1fr) auto auto auto;
+}
+
+.diag-toggle {
+  margin: 0.32rem 0 0.18rem;
 }
 
 .diagnostics {
@@ -561,6 +660,17 @@ input[type="checkbox"] {
   font: 11px/1.35 ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
+.debug-dual-row {
+  display: none;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.5rem;
+  align-items: start;
+}
+
+.app.debug-mode .debug-dual-row {
+  display: grid;
+}
+
 .comm-output {
   display: block;
   min-height: 220px;
@@ -570,6 +680,57 @@ input[type="checkbox"] {
 .comm-line {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+.data0-table-wrap {
+  border: 1px solid var(--diag-border);
+  border-radius: 10px;
+  background: var(--diag-bg);
+  max-height: 320px;
+  overflow: auto;
+}
+
+.data0-table {
+  width: 100%;
+  border-collapse: collapse;
+  font: 12px/1.35 ui-monospace, SFMono-Regular, Menlo, monospace;
+  color: var(--diag-text);
+}
+
+.data0-table thead th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--diag-bg);
+  border-bottom: 1px solid var(--diag-border);
+  text-align: left;
+  font-weight: 700;
+}
+
+.data0-table th,
+.data0-table td {
+  padding: 0.34rem 0.5rem;
+  border-bottom: 1px solid rgba(122, 199, 255, 0.12);
+  white-space: nowrap;
+}
+
+.data0-table td:first-child,
+.data0-table th:first-child {
+  text-align: right;
+}
+
+.data0-table td:nth-child(2),
+.data0-table td:nth-child(3),
+.data0-table th:nth-child(2),
+.data0-table th:nth-child(3) {
+  text-align: right;
+}
+
+.data0-empty-row td {
+  text-align: center !important;
+  color: var(--muted);
+  border-bottom: 0;
+  padding: 0.8rem 0.5rem;
 }
 
 .comm-line.tx {
@@ -653,6 +814,103 @@ input[type="checkbox"] {
   position: relative;
 }
 
+.chart-marker-readout {
+  margin-top: 0.34rem;
+  border: 1px solid var(--diag-border);
+  border-radius: 8px;
+  background: var(--diag-bg);
+  color: var(--diag-text);
+  padding: 0.2rem 0.3rem;
+  font: 11px/1.35 ui-monospace, SFMono-Regular, Menlo, monospace;
+  overflow-x: auto;
+  overflow-y: hidden;
+}
+
+.chart-marker-table {
+  width: max-content;
+  min-width: 0;
+  border-collapse: collapse;
+  table-layout: fixed;
+}
+
+.chart-marker-table th,
+.chart-marker-table td {
+  padding: 0.14rem 0.22rem;
+  border-bottom: 1px solid rgba(122, 199, 255, 0.12);
+  border-right: 1px solid rgba(122, 199, 255, 0.12);
+  vertical-align: top;
+}
+
+.chart-marker-table th:last-child,
+.chart-marker-table td:last-child {
+  border-right: 0;
+}
+
+.chart-marker-table th {
+  color: var(--muted);
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.chart-marker-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
+.chart-marker-table .marker-col-marker {
+  width: 6ch;
+  text-align: center;
+  white-space: nowrap;
+}
+
+.chart-marker-table .marker-col-r,
+.chart-marker-table .marker-col-value,
+.chart-marker-table .marker-col-gammaRe,
+.chart-marker-table .marker-col-gammaIm {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.chart-marker-table .marker-col-x {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.chart-marker-table .marker-col-aux {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.chart-marker-table .marker-col-freq {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.chart-marker-table col.marker-col-marker {
+  width: 6ch;
+}
+
+.chart-marker-table col.marker-col-r,
+.chart-marker-table col.marker-col-value,
+.chart-marker-table col.marker-col-gammaRe,
+.chart-marker-table col.marker-col-gammaIm,
+.chart-marker-table col.marker-col-x {
+  width: 10ch;
+}
+
+.chart-marker-table col.marker-col-aux {
+  width: 10ch;
+}
+
+.chart-marker-table col.marker-col-freq {
+  width: 12ch;
+}
+
+.chart-marker-empty {
+  color: var(--muted);
+  padding: 0.16rem 0.28rem;
+}
+
 .chart-tooltip {
   position: absolute;
   pointer-events: none;
@@ -664,6 +922,7 @@ input[type="checkbox"] {
   color: var(--tooltip-text);
   font: 18px/1.25 ui-monospace, SFMono-Regular, Menlo, monospace;
   max-width: 340px;
+  white-space: pre-line;
 }
 
 .chart-tooltip.hidden {
@@ -676,6 +935,10 @@ input[type="checkbox"] {
   }
 
   .chart-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .debug-dual-row {
     grid-template-columns: 1fr;
   }
 
@@ -705,4 +968,12 @@ input[type="checkbox"] {
   .debug-switch {
     width: fit-content;
   }
+
+  .inline-help-tooltip {
+    top: calc(100% + 0.35rem);
+    left: auto;
+    right: 0;
+    width: min(520px, calc(100vw - 1rem));
+  }
+
 }

@@ -10,7 +10,6 @@ import {
   buildDelaySeries,
   buildTraceSeries,
   toImpedance,
-  toLogMag,
   toReflectionCoefficient,
   toSwr
 } from "../domain/measurement.js";
@@ -23,12 +22,37 @@ const THEME_MODES = new Set(["system", "dark", "light"]);
 const CALIBRATION_STEP_HINTS = {
   open: "Leave TX open (nothing connected).",
   short: "Connect SHORT standard to TX.",
-  load: "Connect 50 ohm LOAD to TX.",
-  isoln: "Connect 50 ohm LOAD to TX for isolation.",
+  load: "Connect 50 Ω LOAD to TX.",
+  isoln: "Connect 50 Ω LOAD to TX for isolation.",
   thru: "Connect TX and RX with a thru cable.",
   done: "Apply the collected calibration steps."
 };
 const CALIBRATION_CAPTURE_STEPS = ["open", "short", "load", "isoln", "thru"];
+const CALIBRATION_HELP_TEXT = [
+  "Calibration quick guide:",
+  "- Set sweep start/stop/points first, then calibrate.",
+  "- Set electrical delay before calibration and keep it the same while measuring.",
+  "- If unsure, start with delay = 0 ps, then recalibrate if you change it.",
+  "",
+  "1-port (antenna/S11 on PORT 1):",
+  "- Connect standards to PORT 1 (TX/S11).",
+  "- Run OPEN, SHORT, LOAD, then press DONE once.",
+  "- O/S/L must all be captured before DONE for a proper 1-port solve.",
+  "- On Smith: OPEN should be near right, SHORT near left, LOAD near center.",
+  "",
+  "2-port extras (mainly for S21/transmission work):",
+  "- THRU: connect PORT 1 <-> PORT 2 directly.",
+  "- ISOLN: isolation/leakage capture (typically done with a load setup).",
+  "- THRU and ISOLN are independent captures.",
+  "- For S21/filter/cable-through work, THRU is recommended; ISOLN is optional but useful for high attenuation/leakage cases.",
+  "- For antenna-only S11 on PORT 1, ISOLN/THRU are usually both optional.",
+  "- If you use THRU/ISOLN, capture them before DONE.",
+  "",
+  "Important notes:",
+  "- If you calibrate with delay=190 ps, keep 190 ps while measuring.",
+  "- Changing delay after calibration shifts phase and can move O/S/L points.",
+  "- If sweep range or point count changes, recalibrate for best accuracy."
+].join("\n");
 
 const CHART_TYPES = [
   { id: "swr", label: "SWR" },
@@ -99,68 +123,6 @@ async function saveWithHandle(handle, blob) {
   await writable.close();
 }
 
-function trimAsciiTail(raw) {
-  const out = raw;
-  const head = [
-    new TextEncoder().encode("capture\r\n"),
-    new TextEncoder().encode("\r\ncapture\r\n")
-  ];
-  let start = 0;
-  for (const h of head) {
-    if (out.length >= h.length) {
-      let ok = true;
-      for (let i = 0; i < h.length; i += 1) {
-        if (out[i] !== h[i]) {
-          ok = false;
-          break;
-        }
-      }
-      if (ok) {
-        start = h.length;
-        break;
-      }
-    }
-  }
-
-  let end = out.length;
-  const tails = [
-    [0x0d, 0x0a, 0x63, 0x68, 0x3e, 0x20],
-    [0x0a, 0x63, 0x68, 0x3e, 0x20],
-    [0x63, 0x68, 0x3e, 0x20]
-  ];
-  for (const t of tails) {
-    if (end < t.length) {
-      continue;
-    }
-    let match = true;
-    for (let i = 0; i < t.length; i += 1) {
-      if (out[end - t.length + i] !== t[i]) {
-        match = false;
-        break;
-      }
-    }
-    if (match) {
-      end -= t.length;
-      break;
-    }
-  }
-
-  return out.slice(start, end);
-}
-
-function extractRgb565Payload(raw) {
-  const width = 800;
-  const height = 480;
-  const size = width * height * 2;
-  if (raw.length < size) {
-    return null;
-  }
-
-  // Capture payload is expected to be exactly one full RGB565 frame.
-  // If extra bytes exist, keep the first frame-length window after wrapper trim.
-  return { width, height, data: raw.slice(0, size) };
-}
-
 function rgb565ToPng(raw, width, height) {
   const canvas = document.createElement("canvas");
   canvas.width = width;
@@ -195,6 +157,10 @@ function rgb565ToPng(raw, width, height) {
 }
 
 async function blobToPng(blob) {
+  const width = 800;
+  const height = 480;
+  const expectedBytes = width * height * 2;
+
   if (blob.type === "image/png") {
     return blob;
   }
@@ -219,12 +185,11 @@ async function blobToPng(blob) {
     });
   }
 
-  const raw = trimAsciiTail(new Uint8Array(await blob.arrayBuffer()));
-  const rgb = extractRgb565Payload(raw);
-  if (!rgb) {
-    throw new Error(`Capture payload incomplete or unknown format (${raw.length} bytes)`);
+  const raw = new Uint8Array(await blob.arrayBuffer());
+  if (raw.length !== expectedBytes) {
+    throw new Error(`Capture payload size mismatch (${raw.length}/${expectedBytes} bytes)`);
   }
-  return rgb565ToPng(rgb.data, rgb.width, rgb.height);
+  return rgb565ToPng(raw, width, height);
 }
 
 function featureAvailable(state, name) {
@@ -243,7 +208,7 @@ function getMinIndex(values) {
   return idx;
 }
 
-function nearestIndexIndex(list, value, tolerance = 2) {
+function nearestIndexIndex(list, value, tolerance = 0) {
   for (let i = 0; i < list.length; i += 1) {
     if (Math.abs(list[i] - value) <= tolerance) {
       return i;
@@ -282,23 +247,78 @@ function recordsFromImportPayload(payload) {
   return [];
 }
 
-function formatScaledUnit(value, units) {
+function formatScaledUnit(value, units, precision = 2) {
   const abs = Math.abs(value);
   for (const unit of units) {
     if (abs < unit.max) {
-      return `${(value * unit.scale).toFixed(2)} ${unit.name}`;
+      return `${(value * unit.scale).toFixed(precision)} ${unit.name}`;
     }
   }
   const fallback = units[units.length - 1];
-  return `${(value * fallback.scale).toFixed(2)} ${fallback.name}`;
+  return `${(value * fallback.scale).toFixed(precision)} ${fallback.name}`;
+}
+
+function formatOhms(value, precision = 2) {
+  if (!Number.isFinite(value)) {
+    return "inf Ω";
+  }
+  return formatScaledUnit(value, [
+    { max: 1, scale: 1e3, name: "mΩ" },
+    { max: 1e3, scale: 1, name: "Ω" },
+    { max: 1e6, scale: 1e-3, name: "kΩ" },
+    { max: 1e9, scale: 1e-6, name: "MΩ" },
+    { max: Number.POSITIVE_INFINITY, scale: 1e-9, name: "GΩ" }
+  ], precision);
+}
+
+function formatValueForChart(type, value) {
+  if (!Number.isFinite(value)) {
+    return "-";
+  }
+  if (type === "linear" || type === "real" || type === "imag") {
+    return value.toFixed(4);
+  }
+  if (type === "resistance" || type === "reactance") {
+    return formatOhms(value);
+  }
+  if (type === "izi") {
+    return formatOhms(value, 3);
+  }
+  if (type === "phase") {
+    return `${value.toFixed(1)} deg`;
+  }
+  if (type === "q") {
+    return value.toFixed(3);
+  }
+  if (type === "delay") {
+    return `${value.toFixed(2)} ns`;
+  }
+  return value.toFixed(2);
 }
 
 function formatReactiveAtFrequency(reactanceOhm, frequencyHz) {
-  if (!Number.isFinite(reactanceOhm)) {
-    return "X inf ohm";
+  const parts = formatReactanceDetails(reactanceOhm, frequencyHz);
+  if (!parts.auxValueText) {
+    return `X ${parts.xValueText}`;
   }
+  return `X ${parts.xValueText} | ${parts.auxKind} ${parts.auxValueText}`;
+}
+
+function formatReactanceDetails(reactanceOhm, frequencyHz) {
+  if (!Number.isFinite(reactanceOhm)) {
+    return {
+      xValueText: "inf Ω",
+      auxKind: "",
+      auxValueText: ""
+    };
+  }
+  const xValueText = formatOhms(reactanceOhm);
   if (!Number.isFinite(frequencyHz) || frequencyHz <= 0 || Math.abs(reactanceOhm) < 1e-9) {
-    return `X ${reactanceOhm.toFixed(2)} ohm`;
+    return {
+      xValueText,
+      auxKind: "",
+      auxValueText: ""
+    };
   }
   if (reactanceOhm < 0) {
     const cFarads = 1 / (2 * Math.PI * frequencyHz * Math.abs(reactanceOhm));
@@ -310,7 +330,11 @@ function formatReactiveAtFrequency(reactanceOhm, frequencyHz) {
       { max: 1, scale: 1e3, name: "mF" },
       { max: Number.POSITIVE_INFINITY, scale: 1, name: "F" }
     ]);
-    return `X ${reactanceOhm.toFixed(2)} ohm | C ${cText}`;
+    return {
+      xValueText,
+      auxKind: "C",
+      auxValueText: cText
+    };
   }
   const lHenries = reactanceOhm / (2 * Math.PI * frequencyHz);
   const lText = formatScaledUnit(lHenries, [
@@ -320,15 +344,37 @@ function formatReactiveAtFrequency(reactanceOhm, frequencyHz) {
     { max: 1, scale: 1e3, name: "mH" },
     { max: Number.POSITIVE_INFINITY, scale: 1, name: "H" }
   ]);
-  return `X ${reactanceOhm.toFixed(2)} ohm | L ${lText}`;
+  return {
+    xValueText,
+    auxKind: "L",
+    auxValueText: lText
+  };
+}
+
+function formatSmithReadout(sample, frequencyHz) {
+  const z = toImpedance(sample);
+  if (!Number.isFinite(z.r) || !Number.isFinite(z.x)) {
+    return {
+      rValueText: "inf Ω",
+      xValueText: "inf Ω",
+      auxKind: "",
+      auxValueText: ""
+    };
+  }
+  const reactance = formatReactanceDetails(z.x, frequencyHz);
+  return {
+    rValueText: formatOhms(z.r),
+    xValueText: reactance.xValueText,
+    auxKind: reactance.auxKind,
+    auxValueText: reactance.auxValueText
+  };
 }
 
 function formatSmithImpedance(sample, frequencyHz) {
-  const z = toImpedance(sample);
-  if (!Number.isFinite(z.r) || !Number.isFinite(z.x)) {
-    return "R inf ohm | X inf ohm";
-  }
-  return `R ${z.r.toFixed(2)} ohm | ${formatReactiveAtFrequency(z.x, frequencyHz)}`;
+  const parts = formatSmithReadout(sample, frequencyHz);
+  return parts.auxValueText
+    ? `R ${parts.rValueText} | X ${parts.xValueText} | ${parts.auxKind} ${parts.auxValueText}`
+    : `R ${parts.rValueText} | X ${parts.xValueText}`;
 }
 
 function formatCalibrationSummary(calibration) {
@@ -399,6 +445,8 @@ export class NanoVnaApp extends HTMLElement {
     this.captureBusy = false;
     this.calibrationBusyStep = null;
     this.debugMode = false;
+    this.data0Rows = [];
+    this.data0LastAt = 0;
     this.themeMediaQuery = typeof window.matchMedia === "function"
       ? window.matchMedia("(prefers-color-scheme: dark)")
       : null;
@@ -410,6 +458,8 @@ export class NanoVnaApp extends HTMLElement {
       this.applyTheme();
       this.refreshCharts();
     };
+    this.calHelpOutsideHandler = null;
+    this.calHelpKeyHandler = null;
   }
 
   connectedCallback() {
@@ -433,6 +483,14 @@ export class NanoVnaApp extends HTMLElement {
     this.unsubscribers.forEach((unsubscribe) => unsubscribe());
     this.unsubscribers = [];
     this.unbindThemeMedia();
+    if (this.calHelpOutsideHandler) {
+      document.removeEventListener("pointerdown", this.calHelpOutsideHandler, true);
+      this.calHelpOutsideHandler = null;
+    }
+    if (this.calHelpKeyHandler) {
+      window.removeEventListener("keydown", this.calHelpKeyHandler, true);
+      this.calHelpKeyHandler = null;
+    }
   }
 
   render() {
@@ -442,7 +500,7 @@ export class NanoVnaApp extends HTMLElement {
         <header class="header">
           <div>
             <h1>NanoVNA-F Web Console</h1>
-            <p class="muted" id="subtitle">Status: <strong id="status-connection">disconnected</strong> | Model: <strong id="status-model">-</strong> | FW: <strong id="status-fw">-</strong> | VBAT: <strong id="status-vbat">-</strong> | Debug: <strong id="status-debug">off</strong></p>
+            <p class="muted" id="subtitle">Status: <strong id="status-connection">disconnected</strong> | Model: <strong id="status-model">-</strong> | FW: <strong id="status-fw">-</strong> | VBAT: <strong id="status-vbat">-</strong> | Acq: <strong id="status-acq">idle</strong> | Debug: <strong id="status-debug">off</strong></p>
             <p id="status-error" class="error"></p>
           </div>
           <div class="header-actions">
@@ -462,9 +520,10 @@ export class NanoVnaApp extends HTMLElement {
           <aside class="left-panel">
             <article class="card">
               <h2>Session</h2>
+              <button id="connect-toggle">Connect</button>
               <div class="row row-actions">
-                <button id="connect-toggle">Connect</button>
-                <button id="acq-toggle" class="secondary">Pause VNA</button>
+                <button id="acq-toggle" class="secondary">Sweep</button>
+                <button id="single-scan-btn" class="secondary">Single</button>
               </div>
               <button id="shot-btn" class="secondary">Capture PNG</button>
             </article>
@@ -495,7 +554,7 @@ export class NanoVnaApp extends HTMLElement {
                 <label>Elec Delay (ps)<input id="edelay-ps" type="number" step="1" value="0"></label>
                 <button id="apply-edelay" class="secondary">Set Delay</button>
               </div>
-              <label class="checkbox-line"><input id="auto-markers" type="checkbox" checked /> Auto markers (min SWR + min dB)</label>
+              <label class="checkbox-line"><input id="auto-markers" type="checkbox" checked /> Auto marker (min SWR)</label>
               <div class="row">
                 <button id="clear-markers" class="secondary">Clear User Markers</button>
                 <button id="reset-charts" class="secondary">Reset Charts</button>
@@ -503,9 +562,25 @@ export class NanoVnaApp extends HTMLElement {
             </article>
 
             <article class="card">
-              <h2>Calibration</h2>
-              <button id="cal-clear" class="danger">Reset Cal</button>
-              <div class="cal-buttons" id="cal-buttons"></div>
+              <h2 class="card-title-row">
+                <span>Calibration</span>
+                <span class="inline-help-wrap">
+                  <button
+                    id="cal-help"
+                    class="inline-help-icon"
+                    type="button"
+                    aria-label="Calibration procedure help"
+                    aria-describedby="cal-help-tooltip"
+                    aria-expanded="false"
+                  >?</button>
+                  <span id="cal-help-tooltip" class="inline-help-tooltip" role="tooltip"></span>
+                </span>
+              </h2>
+              <div id="cal-capture-controls">
+                <button id="cal-clear" class="danger">Reset Cal</button>
+                <div class="cal-buttons" id="cal-buttons"></div>
+              </div>
+              <p class="muted" id="cal-capture-note" hidden>Stop Sweep to run OPEN/SHORT/LOAD/ISOLN/THRU/DONE.</p>
               <p class="muted">Save slot</p>
               <div class="save-slot-buttons" id="save-slot-buttons"></div>
               <p class="muted">Recall slot</p>
@@ -537,13 +612,14 @@ export class NanoVnaApp extends HTMLElement {
               <div class="row diag-row">
                 <input id="diag-command" type="text" value="help" />
                 <button id="diag-run">Run</button>
+                <button id="diag-data0" class="secondary">Data 0</button>
                 <button id="diag-clear" class="secondary">Clear</button>
               </div>
               <label class="checkbox-line diag-toggle">
                 <input id="diag-poll-quiet" type="checkbox" />
-                Quiet background polling
+                Pause all activity (idle sync)
               </label>
-              <p class="muted">Stop auto sweep/edelay/cal/vbat/data polling while debugging.</p>
+              <p class="muted">Stops automatic sweep/cal/vbat/edelay background updates.</p>
               <p class="muted" id="diag-capabilities"></p>
               <pre id="diag-output" class="diag-output"></pre>
             </article>
@@ -552,18 +628,49 @@ export class NanoVnaApp extends HTMLElement {
           <section class="right-panel">
             <section id="chart-grid" class="chart-grid"></section>
 
-            <article class="card diagnostics debug-only">
-              <div class="comms-head">
-                <h2>Comms</h2>
-                <button id="comm-clear" class="secondary">Clear</button>
-              </div>
-              <p class="muted">Live PC ↔ VNA serial stream</p>
-              <div id="comm-output" class="diag-output comm-output"></div>
-            </article>
+            <section class="debug-dual-row">
+              <article class="card diagnostics">
+                <div class="comms-head">
+                  <h2>Comms</h2>
+                  <button id="comm-clear" class="secondary">Clear</button>
+                </div>
+                <p class="muted">Live PC ↔ VNA serial stream</p>
+                <div id="comm-output" class="diag-output comm-output"></div>
+              </article>
+
+              <article class="card diagnostics">
+                <div class="comms-head">
+                  <h2>Data 0 Buffer</h2>
+                  <span class="muted" id="data0-meta">No data</span>
+                </div>
+                <p class="muted">Read from Diagnostics -> Data 0 (no new scan).</p>
+                <div class="data0-table-wrap">
+                  <table class="data0-table">
+                    <thead>
+                      <tr>
+                        <th>Freq (Hz)</th>
+                        <th>Re</th>
+                        <th>Im</th>
+                      </tr>
+                    </thead>
+                    <tbody id="data0-table-body">
+                      <tr class="data0-empty-row">
+                        <td colspan="3">No data 0 capture yet.</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </article>
+            </section>
           </section>
         </section>
       </div>
     `;
+
+    const calTooltip = this.$("#cal-help-tooltip");
+    if (calTooltip) {
+      calTooltip.textContent = CALIBRATION_HELP_TEXT;
+    }
 
     const calHost = this.$("#cal-buttons");
     for (const step of CALIBRATION_STEPS) {
@@ -577,7 +684,7 @@ export class NanoVnaApp extends HTMLElement {
     }
 
     const recallHost = this.$("#recall-buttons");
-    for (let slot = 0; slot <= 5; slot += 1) {
+    for (let slot = 0; slot <= 6; slot += 1) {
       const button = document.createElement("button");
       button.type = "button";
       button.dataset.slot = String(slot);
@@ -587,7 +694,7 @@ export class NanoVnaApp extends HTMLElement {
     }
 
     const saveHost = this.$("#save-slot-buttons");
-    for (let slot = 0; slot <= 5; slot += 1) {
+    for (let slot = 0; slot <= 6; slot += 1) {
       const button = document.createElement("button");
       button.type = "button";
       button.dataset.saveSlot = String(slot);
@@ -604,6 +711,7 @@ export class NanoVnaApp extends HTMLElement {
 
     this.renderChartGrid();
     this.renderRecordList();
+    this.renderData0Table();
   }
 
   bindThemeMedia() {
@@ -780,17 +888,25 @@ export class NanoVnaApp extends HTMLElement {
       const name = document.createElement("span");
       name.className = "record-name";
       name.textContent = record.name;
+      const stamp = formatRecordTime(record.createdAt);
+      const date = document.createElement("span");
+      date.className = "record-date";
+      date.textContent = stamp;
+      date.title = record.createdAt ?? "";
+      const head = document.createElement("span");
+      head.className = "record-head";
+      head.append(name, date);
+
       const meta = document.createElement("span");
       meta.className = "record-meta";
-      const stamp = formatRecordTime(record.createdAt);
       const start = Number(record.sweep?.startHz);
       const stop = Number(record.sweep?.stopHz);
       const range = Number.isFinite(start) && Number.isFinite(stop)
         ? `${formatHz(start)} -> ${formatHz(stop)}`
         : "";
       const pointText = `${record.sweep?.points ?? "-"} pts`;
-      meta.textContent = [range, pointText, stamp].filter(Boolean).join(" • ");
-      select.append(name, meta);
+      meta.textContent = [range, pointText].filter(Boolean).join(" • ");
+      select.append(head, meta);
 
       const remove = document.createElement("button");
       remove.type = "button";
@@ -952,14 +1068,12 @@ export class NanoVnaApp extends HTMLElement {
     if (this.resolvedTheme === "light") {
       return {
         user: "#136b95",
-        autoSwr: "#ae6a00",
-        autoDb: "#b23a6d"
+        autoSwr: "#ae6a00"
       };
     }
     return {
       user: "#9bf6ff",
-      autoSwr: "#ffd166",
-      autoDb: "#ff8fab"
+      autoSwr: "#ffd166"
     };
   }
 
@@ -976,6 +1090,18 @@ export class NanoVnaApp extends HTMLElement {
   setCalibrationBusy(step = null) {
     this.calibrationBusyStep = step;
     this.applyCapabilityState();
+  }
+
+  setCalibrationHelpOpen(open) {
+    const wrap = this.$(".inline-help-wrap");
+    const button = this.$("#cal-help");
+    const tip = this.$("#cal-help-tooltip");
+    if (!wrap || !button || !tip) {
+      return;
+    }
+    const nextOpen = Boolean(open);
+    wrap.classList.toggle("open", nextOpen);
+    button.setAttribute("aria-expanded", nextOpen ? "true" : "false");
   }
 
   bindEvents() {
@@ -1000,6 +1126,35 @@ export class NanoVnaApp extends HTMLElement {
       this.appendDiag(`[debug] ${this.debugMode ? "enabled" : "disabled"}\n`);
     });
 
+    const calHelpWrap = this.$(".inline-help-wrap");
+    const calHelpButton = this.$("#cal-help");
+    if (calHelpWrap && calHelpButton) {
+      calHelpButton.addEventListener("click", (event) => {
+        event.preventDefault();
+        const open = !calHelpWrap.classList.contains("open");
+        this.setCalibrationHelpOpen(open);
+      });
+      this.calHelpOutsideHandler = (event) => {
+        if (!calHelpWrap.classList.contains("open")) {
+          return;
+        }
+        const path = typeof event.composedPath === "function" ? event.composedPath() : [];
+        if (path.includes(calHelpWrap)) {
+          return;
+        }
+        this.setCalibrationHelpOpen(false);
+      };
+      this.calHelpKeyHandler = (event) => {
+        if (event.key !== "Escape" || !calHelpWrap.classList.contains("open")) {
+          return;
+        }
+        this.setCalibrationHelpOpen(false);
+        calHelpButton.focus();
+      };
+      document.addEventListener("pointerdown", this.calHelpOutsideHandler, true);
+      window.addEventListener("keydown", this.calHelpKeyHandler, true);
+    }
+
     this.$("#connect-toggle").addEventListener("click", async () => {
       try {
         if (this.state?.connection === "connected") {
@@ -1014,11 +1169,19 @@ export class NanoVnaApp extends HTMLElement {
 
     this.$("#acq-toggle").addEventListener("click", async () => {
       try {
-        if (this.state?.acquisitionPaused) {
-          await this.session.resumeAcquisition();
+        if (this.state?.acquisition?.mode === "continuous") {
+          await this.session.stopContinuousScan();
         } else {
-          await this.session.pauseAcquisition();
+          await this.session.startContinuousScan();
         }
+      } catch (error) {
+        this.notifyError(error);
+      }
+    });
+
+    this.$("#single-scan-btn").addEventListener("click", async () => {
+      try {
+        await this.session.singleScan();
       } catch (error) {
         this.notifyError(error);
       }
@@ -1253,10 +1416,6 @@ export class NanoVnaApp extends HTMLElement {
       }
     });
 
-    this.$("#diag-poll-quiet").addEventListener("change", (event) => {
-      this.session.setBackgroundPollingSuppressed(Boolean(event.target.checked));
-    });
-
     this.$("#diag-run").addEventListener("click", async () => {
       const command = this.$("#diag-command").value.trim();
       if (!command) {
@@ -1271,6 +1430,30 @@ export class NanoVnaApp extends HTMLElement {
       }
     });
 
+    this.$("#diag-data0").addEventListener("click", async () => {
+      try {
+        const trace = await this.session.readDataBufferTrace();
+        this.data0Rows = trace.samples.map((sample, index) => ({
+          freqHz: trace.frequencies?.[index] ?? Number.NaN,
+          re: sample.re,
+          im: sample.im
+        }));
+        this.data0LastAt = Date.now();
+        this.renderData0Table();
+        if (this.activeRecordId) {
+          this.setActiveRecord(null);
+        }
+        this.appendDiag(`[data 0] loaded ${trace.samples.length} samples from VNA buffer\n`);
+      } catch (error) {
+        this.appendDiag(`$ data 0\n[error] ${error.message}\n`);
+        this.notifyError(error);
+      }
+    });
+
+    this.$("#diag-poll-quiet").addEventListener("change", (event) => {
+      this.session.setBackgroundPollingSuppressed(Boolean(event.target.checked));
+    });
+
     this.$("#diag-clear").addEventListener("click", () => {
       this.$("#diag-output").textContent = "";
     });
@@ -1278,6 +1461,36 @@ export class NanoVnaApp extends HTMLElement {
     this.$("#comm-clear").addEventListener("click", () => {
       this.$("#comm-output").textContent = "";
     });
+  }
+
+  renderData0Table() {
+    const body = this.$("#data0-table-body");
+    const meta = this.$("#data0-meta");
+    if (!body || !meta) {
+      return;
+    }
+
+    if (!this.data0Rows.length) {
+      body.innerHTML = `
+        <tr class="data0-empty-row">
+          <td colspan="3">No data 0 capture yet.</td>
+        </tr>
+      `;
+      meta.textContent = "No data";
+      return;
+    }
+
+    body.innerHTML = this.data0Rows.map((row) => {
+      const freq = Number.isFinite(row.freqHz) ? Math.round(row.freqHz) : "-";
+      const re = Number.isFinite(row.re) ? row.re.toFixed(9) : "-";
+      const im = Number.isFinite(row.im) ? row.im.toFixed(9) : "-";
+      return `<tr><td>${freq}</td><td>${re}</td><td>${im}</td></tr>`;
+    }).join("");
+
+    const stamp = this.data0LastAt
+      ? new Date(this.data0LastAt).toLocaleTimeString()
+      : "-";
+    meta.textContent = `${this.data0Rows.length} pts @ ${stamp}`;
   }
 
   renderChartGrid() {
@@ -1324,6 +1537,7 @@ export class NanoVnaApp extends HTMLElement {
           </div>
           <div class="chart-tooltip hidden"></div>
           <canvas class="slot-canvas" width="1200" height="840"></canvas>
+          <div class="chart-marker-readout"></div>
         `;
 
         const select = card.querySelector(".slot-type");
@@ -1350,10 +1564,6 @@ export class NanoVnaApp extends HTMLElement {
             return;
           }
           const index = traceIndexFromCanvasX(canvas, count, x);
-          const auto = this.getAutoMarkerIndices(type);
-          if (auto.includes(index)) {
-            return;
-          }
           const existing = nearestIndexIndex(this.userMarkers, index);
           if (existing >= 0) {
             this.userMarkers.splice(existing, 1);
@@ -1397,26 +1607,28 @@ export class NanoVnaApp extends HTMLElement {
 
     const freq = frame.frequencies[idx];
     const sample = frame.samples[idx];
-    let text = `${formatHz(freq)}`;
+    const lines = [`${formatHz(freq)}`];
 
     if (type === "smith" || type === "polar") {
       const g = toReflectionCoefficient(sample);
-      text += ` | Γ ${g.re.toFixed(3)} ${g.im >= 0 ? "+" : ""}${g.im.toFixed(3)}j`;
-      text += ` | ${formatSmithImpedance(sample, freq)}`;
+      lines.push(`Γ ${g.re.toFixed(3)} ${g.im >= 0 ? "+" : ""}${g.im.toFixed(3)}j`);
+      lines.push(...formatSmithImpedance(sample, freq).split(" | "));
     } else if (type === "delay") {
       const ds = buildDelaySeries(frame);
-      const d = ds[Math.max(0, Math.min(ds.length - 1, idx - 1))];
-      text += ` | DELAY ${d ? d.y.toFixed(2) : "-"} ns`;
+      const d = ds[Math.max(0, Math.min(ds.length - 1, idx))];
+      lines.push(`DELAY ${d ? d.y.toFixed(2) : "-"} ns`);
     } else {
       const s = buildTraceSeries(frame, type);
       const v = s[idx]?.y;
-      text += ` | ${chartLabel(type).toUpperCase()} ${Number.isFinite(v) ? v.toFixed(2) : "-"}`;
+      lines.push(`${chartLabel(type).toUpperCase()} ${formatValueForChart(type, v)}`);
     }
 
-    tip.textContent = text;
+    tip.textContent = lines.join("\n");
     tip.classList.remove("hidden");
-    tip.style.left = `${Math.max(8, Math.min(rect.width - 260, event.clientX - rect.left + 10))}px`;
-    tip.style.top = `${Math.max(8, Math.min(rect.height - 26, event.clientY - rect.top + 10))}px`;
+    const tipWidth = Math.max(120, tip.offsetWidth || 260);
+    const tipHeight = Math.max(26, tip.offsetHeight || 26);
+    tip.style.left = `${Math.max(8, Math.min(rect.width - tipWidth - 8, event.clientX - rect.left + 10))}px`;
+    tip.style.top = `${Math.max(8, Math.min(rect.height - tipHeight - 8, event.clientY - rect.top + 10))}px`;
   }
 
   hideSlotTooltip(slot) {
@@ -1443,7 +1655,6 @@ export class NanoVnaApp extends HTMLElement {
 
     if (this.profile.autoMarkers !== false) {
       const swrValues = samples.map((sample) => toSwr(sample));
-      const dbValues = samples.map((sample) => toLogMag(sample));
       auto.push({
         index: getMinIndex(swrValues),
         label: "MIN SWR",
@@ -1452,32 +1663,38 @@ export class NanoVnaApp extends HTMLElement {
         kind: "auto",
         color: colors.autoSwr
       });
-      auto.push({
-        index: getMinIndex(dbValues),
-        label: "MIN dB",
-        badge: "MIN",
-        metric: "logmag",
-        kind: "auto",
-        color: colors.autoDb
-      });
     }
 
     this.userMarkers = this.userMarkers.filter((index) => Number.isInteger(index) && index >= 0 && index < samples.length);
     let markerNumber = 1;
     this.userMarkers.forEach((index) => {
-      if (!auto.some((m) => m.index === index)) {
-        markers.push({
-          index,
-          label: String(markerNumber),
-          badge: String(markerNumber),
-          kind: "user",
-          color: colors.user
-        });
-        markerNumber += 1;
-      }
+      markers.push({
+        index,
+        label: String(markerNumber),
+        badge: String(markerNumber),
+        kind: "user",
+        color: colors.user
+      });
+      markerNumber += 1;
     });
 
     markers.push(...auto);
+    const badgeStacks = new Map();
+    markers.forEach((marker) => {
+      const list = badgeStacks.get(marker.index);
+      if (list) {
+        list.push(marker);
+      } else {
+        badgeStacks.set(marker.index, [marker]);
+      }
+    });
+    for (const list of badgeStacks.values()) {
+      const total = list.length;
+      list.forEach((marker, stackIndex) => {
+        marker.badgeStackIndex = stackIndex;
+        marker.badgeStackTotal = total;
+      });
+    }
     return markers;
   }
 
@@ -1485,31 +1702,140 @@ export class NanoVnaApp extends HTMLElement {
     if (!marker || marker.kind !== "auto") {
       return true;
     }
-    if (type === "smith" || type === "polar") {
-      return true;
-    }
-    return marker.metric === type;
+    return true;
   }
 
-  getAutoMarkerIndices(type = null) {
-    const samples = this.getActiveTraceFrame()?.samples ?? [];
-    if (this.profile.autoMarkers === false || !samples.length) {
-      return [];
+  buildMarkerReadoutSpec(type, frame, markers) {
+    if (!markers.length || !frame?.frequencies?.length || !frame?.samples?.length) {
+      return {
+        headers: [],
+        rows: []
+      };
     }
-    const swrValues = samples.map((sample) => toSwr(sample));
-    const dbValues = samples.map((sample) => toLogMag(sample));
-    const minSwr = getMinIndex(swrValues);
-    const minDb = getMinIndex(dbValues);
-    if (type === "swr") {
-      return [minSwr];
-    }
-    if (type === "logmag") {
-      return [minDb];
-    }
+
     if (type === "smith" || type === "polar") {
-      return [minSwr, minDb];
+      return {
+        headers: [
+          { key: "marker", label: "Marker" },
+          { key: "gammaRe", label: "Γ Re" },
+          { key: "gammaIm", label: "Γ Im" },
+          { key: "r", label: "R (Ω)" },
+          { key: "x", label: "X (Ω)" },
+          { key: "aux", label: "C/L" },
+          { key: "freq", label: "Freq" }
+        ],
+        rows: markers
+          .filter((marker) => marker.index >= 0 && marker.index < frame.samples.length)
+          .map((marker) => {
+            const freq = frame.frequencies[marker.index] ?? 0;
+            const point = frame.samples[marker.index];
+            const gamma = toReflectionCoefficient(point);
+            const parts = formatSmithReadout(point, freq);
+            return {
+              marker: marker.badge ?? marker.label,
+              gammaRe: Number.isFinite(gamma.re) ? gamma.re.toFixed(4) : "-",
+              gammaIm: Number.isFinite(gamma.im) ? `${gamma.im.toFixed(4)}j` : "-",
+              r: parts.rValueText,
+              x: parts.xValueText,
+              aux: parts.auxValueText || "-",
+              freq: formatHz(freq)
+            };
+          })
+      };
     }
-    return [];
+
+    if (type === "delay") {
+      const series = buildDelaySeries(frame);
+      return {
+        headers: [
+          { key: "marker", label: "Marker" },
+          { key: "value", label: chartLabel(type).toUpperCase() },
+          { key: "freq", label: "Freq" }
+        ],
+        rows: markers
+          .map((marker) => {
+            const idx = Math.max(0, Math.min(series.length - 1, marker.index));
+            const point = series[idx];
+            if (!point) {
+              return null;
+            }
+            return {
+              marker: marker.badge ?? marker.label,
+              value: formatValueForChart(type, point.y),
+              freq: formatHz(point.x)
+            };
+          })
+          .filter(Boolean)
+      };
+    }
+
+    const series = buildTraceSeries(frame, type);
+    return {
+      headers: [
+        { key: "marker", label: "Marker" },
+        { key: "value", label: chartLabel(type).toUpperCase() },
+        { key: "freq", label: "Freq" }
+      ],
+      rows: markers
+        .filter((marker) => marker.index >= 0 && marker.index < series.length)
+        .map((marker) => {
+          const point = series[marker.index];
+          return {
+            marker: marker.badge ?? marker.label,
+            value: formatValueForChart(type, point?.y),
+            freq: formatHz(point?.x ?? 0)
+          };
+        })
+    };
+  }
+
+  renderChartMarkerReadout(slot, type, frame, markers) {
+    const host = this.shadowRoot.querySelector(`.chart-card[data-slot="${slot}"] .chart-marker-readout`);
+    if (!host) {
+      return;
+    }
+    const spec = this.buildMarkerReadoutSpec(type, frame, markers);
+    host.textContent = "";
+    if (!spec.rows.length) {
+      const empty = document.createElement("div");
+      empty.className = "chart-marker-empty";
+      empty.textContent = "No markers";
+      host.append(empty);
+      return;
+    }
+    const table = document.createElement("table");
+    table.className = "chart-marker-table";
+    const colGroup = document.createElement("colgroup");
+    for (const header of spec.headers) {
+      const col = document.createElement("col");
+      col.className = `marker-col-${header.key}`;
+      colGroup.append(col);
+    }
+    table.append(colGroup);
+    const head = document.createElement("thead");
+    const headRow = document.createElement("tr");
+    for (const header of spec.headers) {
+      const cell = document.createElement("th");
+      cell.className = `marker-col-${header.key}`;
+      cell.textContent = header.label;
+      headRow.append(cell);
+    }
+    head.append(headRow);
+    table.append(head);
+
+    const body = document.createElement("tbody");
+    for (const row of spec.rows) {
+      const tr = document.createElement("tr");
+      for (const header of spec.headers) {
+        const td = document.createElement("td");
+        td.className = `marker-col-${header.key}`;
+        td.textContent = row[header.key] ?? "-";
+        tr.append(td);
+      }
+      body.append(tr);
+    }
+    table.append(body);
+    host.append(table);
   }
 
   refresh() {
@@ -1523,8 +1849,12 @@ export class NanoVnaApp extends HTMLElement {
     this.$("#status-vbat").textContent = Number.isFinite(this.state.power?.voltageV)
       ? `${this.state.power.voltageV.toFixed(2)} V`
       : "-";
+    const acquisition = this.state.acquisition ?? {};
+    const acqMode = acquisition.mode === "continuous" ? "continuous" : "idle";
+    const acqScans = Number.isFinite(acquisition.scansCompleted) ? acquisition.scansCompleted : 0;
+    this.$("#status-acq").textContent = `${acqMode} (${acqScans})`;
     this.$("#status-error").textContent = this.state.error ?? "";
-    this.$("#acq-toggle").textContent = this.state.acquisitionPaused ? "Resume VNA" : "Pause VNA";
+    this.$("#acq-toggle").textContent = acqMode === "continuous" ? "Stop" : "Sweep";
     this.$("#connect-toggle").textContent = this.state.connection === "connected"
       ? "Disconnect"
       : this.state.connection === "connecting"
@@ -1555,13 +1885,6 @@ export class NanoVnaApp extends HTMLElement {
       button.classList.toggle("done", done);
     }
 
-    for (const button of this.shadowRoot.querySelectorAll("#recall-buttons button")) {
-      button.classList.toggle("active", Number(button.dataset.slot) === cal.slot);
-    }
-    for (const button of this.shadowRoot.querySelectorAll("#save-slot-buttons button")) {
-      button.classList.toggle("active", Number(button.dataset.saveSlot) === cal.slot);
-    }
-
     const capabilities = Object.entries(this.state.capabilities ?? {})
       .filter(([, enabled]) => enabled)
       .map(([name]) => name)
@@ -1579,36 +1902,55 @@ export class NanoVnaApp extends HTMLElement {
   applyCapabilityState() {
     const connected = this.state.connection === "connected";
     const connecting = this.state.connection === "connecting";
+    const continuous = this.state.acquisition?.mode === "continuous";
+    const calAvailable = featureAvailable(this.state, "cal");
     const gated = {
       "#apply-sweep": featureAvailable(this.state, "sweep"),
+      "#single-scan-btn": featureAvailable(this.state, "scan"),
       "#shot-btn": featureAvailable(this.state, "capture"),
       "#apply-edelay": featureAvailable(this.state, "edelay"),
-      "#cal-clear": featureAvailable(this.state, "cal")
+      "#cal-clear": calAvailable,
+      "#diag-data0": featureAvailable(this.state, "data")
     };
 
     for (const [selector, allowed] of Object.entries(gated)) {
       const busyBlock = (selector === "#shot-btn" && this.captureBusy)
-        || (selector === "#cal-clear" && Boolean(this.calibrationBusyStep));
+        || (selector === "#shot-btn" && continuous)
+        || (selector === "#single-scan-btn" && continuous)
+        || (selector === "#cal-clear" && Boolean(this.calibrationBusyStep))
+        || (selector === "#cal-clear" && continuous)
+        || (selector === "#diag-data0" && continuous);
       this.$(selector).disabled = !connected || !allowed || busyBlock;
     }
 
     this.$("#connect-toggle").disabled = connecting;
-    this.$("#acq-toggle").disabled = !connected;
+    this.$("#acq-toggle").disabled = !connected || !featureAvailable(this.state, "scan");
     this.$("#sweep-start").disabled = !connected || !featureAvailable(this.state, "sweep");
     this.$("#sweep-stop").disabled = !connected || !featureAvailable(this.state, "sweep");
     this.$("#sweep-points").disabled = !connected || !featureAvailable(this.state, "sweep");
     this.$("#edelay-ps").disabled = !connected || !featureAvailable(this.state, "edelay");
+    this.$("#diag-run").disabled = !connected || continuous;
+    this.$("#diag-command").disabled = !connected || continuous;
 
     for (const button of this.shadowRoot.querySelectorAll("#cal-buttons button")) {
       const isBusy = this.calibrationBusyStep && button.dataset.step === this.calibrationBusyStep;
       button.classList.toggle("loading", Boolean(isBusy));
-      button.disabled = Boolean(this.calibrationBusyStep) || !connected || !featureAvailable(this.state, "cal");
+      button.disabled = Boolean(this.calibrationBusyStep) || !connected || !calAvailable || continuous;
     }
     for (const button of this.shadowRoot.querySelectorAll("#save-slot-buttons button")) {
       button.disabled = !connected || !featureAvailable(this.state, "save");
     }
     for (const button of this.shadowRoot.querySelectorAll("#recall-buttons button")) {
       button.disabled = !connected || !featureAvailable(this.state, "recall");
+    }
+
+    const calCaptureControls = this.$("#cal-capture-controls");
+    if (calCaptureControls) {
+      calCaptureControls.hidden = continuous;
+    }
+    const calCaptureNote = this.$("#cal-capture-note");
+    if (calCaptureNote) {
+      calCaptureNote.hidden = !continuous;
     }
 
     this.$("#record-save").disabled = !this.canSaveCurrentRecord();
@@ -1640,15 +1982,17 @@ export class NanoVnaApp extends HTMLElement {
     }
     const frame = this.getActiveTraceFrame();
     const markers = this.buildMarkers();
+    const visibleMarkers = markers.filter((marker) => this.markerVisibleForType(marker, type));
     const hoverIndex = this.hoverIndex;
     renderChart(
       canvas,
       frame,
       type,
-      markers.filter((marker) => this.markerVisibleForType(marker, type)),
+      visibleMarkers,
       Number.isFinite(hoverIndex) ? hoverIndex : null,
       this.resolvedTheme
     );
+    this.renderChartMarkerReadout(slot, type, frame, visibleMarkers);
   }
 
   appendDiag(text) {
