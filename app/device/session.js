@@ -31,7 +31,12 @@ const DEFAULT_STATE = {
     timestamp: 0,
     rawLine: ""
   },
-  acquisitionPaused: false,
+  acquisition: {
+    mode: "idle",
+    scansCompleted: 0,
+    consecutiveErrors: 0,
+    lastScanAt: 0
+  },
   traceFrame: {
     frequencies: [],
     samples: [],
@@ -49,15 +54,25 @@ export class DeviceSession {
     this.transport = new WebSerialTransport();
     this.protocol = new NanoVnaProtocol(this.transport);
     this.queue = Promise.resolve();
-    this.pollTimer = null;
-    this.pollIntervalMs = 600;
-    this.pollingEnabled = false;
-    this.pollInFlight = false;
+
+    this.metadataSyncTimer = null;
+    this.metadataIntervalMs = 2500;
+    this.metadataSyncInFlight = false;
+
+    this.continuousEnabled = false;
+    this.continuousLoopPromise = null;
 
     this.transport.onError((error) => this.updateState({ error: error.message }));
     this.transport.onDisconnect(() => {
-      this.stopPolling();
-      this.updateState({ connection: "disconnected" });
+      this.continuousEnabled = false;
+      this.stopMetadataSync();
+      this.updateState({
+        connection: "disconnected",
+        acquisition: {
+          ...this.state.acquisition,
+          mode: "idle"
+        }
+      });
     });
   }
 
@@ -90,6 +105,10 @@ export class DeviceSession {
         ...this.state.power,
         ...(partial.power ?? {})
       },
+      acquisition: {
+        ...this.state.acquisition,
+        ...(partial.acquisition ?? {})
+      },
       traceFrame: {
         ...this.state.traceFrame,
         ...(partial.traceFrame ?? {})
@@ -112,19 +131,38 @@ export class DeviceSession {
       throw new Error("Web Serial API is not supported in this browser");
     }
 
-    this.updateState({ connection: "connecting", error: null });
+    this.updateState({
+      connection: "connecting",
+      error: null,
+      acquisition: {
+        mode: "idle",
+        scansCompleted: 0,
+        consecutiveErrors: 0,
+        lastScanAt: 0
+      }
+    });
     await this.transport.open();
     await this.protocol.wake();
+    await this.protocol.ensurePrompt(1_500);
 
-    return this.enqueue(async () => {
+    await this.enqueue(async () => {
       const info = await this.protocol.getDeviceInfo();
       const capabilities = await this.protocol.probeCapabilities();
+
+      if (capabilities.pause) {
+        try {
+          await this.protocol.pauseDevice();
+        } catch {
+        }
+      }
+
       const sweep = capabilities.sweep
         ? await this.protocol.getSweepConfig()
         : this.state.sweep;
       const edelayPs = capabilities.edelay
         ? await this.protocol.getElectricalDelay()
         : this.state.display.edelayPs;
+
       let calibration = this.state.calibration;
       if (capabilities.cal) {
         try {
@@ -139,6 +177,7 @@ export class DeviceSession {
         } catch {
         }
       }
+
       let power = this.state.power;
       if (capabilities.vbat) {
         try {
@@ -153,17 +192,14 @@ export class DeviceSession {
         } catch {
         }
       }
-      let traceFrame = this.state.traceFrame;
-      if (capabilities.data) {
-        try {
-          const trace = await this.protocol.readTrace(sweep);
-          traceFrame = {
-            ...trace,
-            timestamp: Date.now()
-          };
-        } catch {
-        }
-      }
+
+      const traceFrame = this.state.traceFrame;
+      const acquisition = {
+        mode: "idle",
+        scansCompleted: 0,
+        consecutiveErrors: 0,
+        lastScanAt: 0
+      };
 
       this.updateState({
         connection: "connected",
@@ -174,77 +210,96 @@ export class DeviceSession {
         display: { edelayPs },
         power,
         traceFrame,
+        acquisition,
         error: null
       });
-
-      this.startPolling();
     });
+
+    this.startMetadataSync();
   }
 
   async disconnect() {
-    this.stopPolling();
+    this.continuousEnabled = false;
+    await this.stopContinuousScan();
+    this.stopMetadataSync();
     await this.transport.close();
-    this.updateState({ connection: "disconnected", captureDiagnostics: null });
+    this.updateState({
+      connection: "disconnected",
+      captureDiagnostics: null,
+      acquisition: {
+        ...this.state.acquisition,
+        mode: "idle"
+      }
+    });
   }
 
-  startPolling(intervalMs = this.pollIntervalMs) {
+  startMetadataSync(intervalMs = this.metadataIntervalMs) {
+    this.stopMetadataSync();
     if (this.state.backgroundPollingSuppressed) {
-      this.stopPolling();
       return;
     }
     const normalizedInterval = Number.isFinite(intervalMs)
-      ? Math.max(150, Math.round(intervalMs))
-      : 600;
-    this.stopPolling();
-    this.pollIntervalMs = normalizedInterval;
-    this.pollingEnabled = true;
-    this.scheduleNextPoll(0);
+      ? Math.max(1000, Math.round(intervalMs))
+      : 2500;
+    this.metadataIntervalMs = normalizedInterval;
+    this.scheduleMetadataSync(normalizedInterval);
   }
 
-  scheduleNextPoll(delayMs = this.pollIntervalMs) {
-    if (!this.pollingEnabled || this.state.backgroundPollingSuppressed) {
+  stopMetadataSync() {
+    if (this.metadataSyncTimer) {
+      clearTimeout(this.metadataSyncTimer);
+      this.metadataSyncTimer = null;
+    }
+  }
+
+  scheduleMetadataSync(delayMs = this.metadataIntervalMs) {
+    if (this.state.backgroundPollingSuppressed) {
+      this.stopMetadataSync();
       return;
     }
+    this.stopMetadataSync();
     const waitMs = Math.max(0, Math.round(delayMs));
-    this.pollTimer = setTimeout(async () => {
-      this.pollTimer = null;
-      if (!this.pollingEnabled || this.state.connection !== "connected") {
-        return;
+    this.metadataSyncTimer = setTimeout(async () => {
+      this.metadataSyncTimer = null;
+      await this.syncMetadataOnce();
+      if (this.state.connection === "connected") {
+        this.scheduleMetadataSync(this.metadataIntervalMs);
       }
-      await this.pollTrace();
-      const nextDelay = Math.max(120, this.pollIntervalMs);
-      this.scheduleNextPoll(nextDelay);
     }, waitMs);
   }
 
-  stopPolling() {
-    this.pollingEnabled = false;
-    if (this.pollTimer) {
-      clearTimeout(this.pollTimer);
-      this.pollTimer = null;
+  async syncMetadataOnce() {
+    if (this.metadataSyncInFlight) {
+      return;
     }
-  }
-
-  async pollTrace() {
     if (this.state.backgroundPollingSuppressed) {
       return;
     }
-    const caps = this.state.capabilities ?? {};
-    if (this.pollInFlight || (!caps.data && !caps.vbat && !caps.sweep && !caps.edelay && !caps.cal)) {
+    if (this.state.connection !== "connected") {
       return;
     }
-    this.pollInFlight = true;
+    if (this.state.acquisition.mode !== "idle") {
+      return;
+    }
+
+    const caps = this.state.capabilities ?? {};
+    if (!caps.sweep && !caps.edelay && !caps.cal && !caps.vbat) {
+      return;
+    }
+
+    this.metadataSyncInFlight = true;
     try {
       await this.enqueue(async () => {
+        if (this.state.connection !== "connected" || this.state.acquisition.mode !== "idle") {
+          return;
+        }
+
         const partial = {};
         const now = Date.now();
-        let sweep = this.state.sweep;
 
         if (caps.sweep) {
           try {
-            const currentSweep = await this.protocol.getSweepConfig();
-            partial.sweep = currentSweep;
-            sweep = currentSweep;
+            partial.sweep = await this.protocol.getSweepConfig();
           } catch {
           }
         }
@@ -285,28 +340,168 @@ export class DeviceSession {
           }
         }
 
-        if (caps.data && !this.state.acquisitionPaused) {
-          try {
-            const trace = await this.protocol.readTrace(sweep);
-            partial.traceFrame = {
-              ...trace,
-              timestamp: now
-            };
-          } catch {
-          }
-        }
-
         if (Object.keys(partial).length > 0) {
           this.updateState(partial);
         }
       });
     } catch {
     } finally {
-      this.pollInFlight = false;
+      this.metadataSyncInFlight = false;
     }
   }
 
+  async ensureAcquisitionIdle() {
+    if (this.state.acquisition.mode === "continuous" || this.continuousEnabled || this.continuousLoopPromise) {
+      await this.stopContinuousScan();
+    }
+  }
+
+  async startContinuousScan() {
+    if (this.state.connection !== "connected") {
+      throw new Error("Device is not connected");
+    }
+    if (!this.state.capabilities?.scan) {
+      throw new Error("Firmware does not support scan command");
+    }
+    if (this.continuousEnabled && this.state.acquisition.mode === "continuous") {
+      return;
+    }
+
+    await this.ensureAcquisitionIdle();
+
+    this.continuousEnabled = true;
+    this.updateState({
+      acquisition: {
+        ...this.state.acquisition,
+        mode: "continuous",
+        consecutiveErrors: 0
+      }
+    });
+
+    this.runContinuousLoop();
+  }
+
+  async stopContinuousScan() {
+    this.continuousEnabled = false;
+    if (this.state.acquisition.mode === "continuous") {
+      this.updateState({
+        acquisition: {
+          ...this.state.acquisition,
+          mode: "idle"
+        }
+      });
+    }
+    if (this.continuousLoopPromise) {
+      await this.continuousLoopPromise.catch(() => {});
+    }
+  }
+
+  runContinuousLoop() {
+    if (this.continuousLoopPromise) {
+      return this.continuousLoopPromise;
+    }
+
+    this.continuousLoopPromise = (async () => {
+      while (this.continuousEnabled && this.state.connection === "connected" && this.state.acquisition.mode === "continuous") {
+        try {
+          await this.enqueue(async () => {
+            const trace = await this.protocol.scanTrace(this.state.sweep);
+            const now = Date.now();
+            this.updateState({
+              traceFrame: {
+                ...trace,
+                timestamp: now
+              },
+              acquisition: {
+                ...this.state.acquisition,
+                mode: "continuous",
+                scansCompleted: (this.state.acquisition?.scansCompleted ?? 0) + 1,
+                consecutiveErrors: 0,
+                lastScanAt: now
+              },
+              error: null
+            });
+          });
+        } catch (error) {
+          this.continuousEnabled = false;
+          this.updateState({
+            acquisition: {
+              ...this.state.acquisition,
+              mode: "idle",
+              consecutiveErrors: (this.state.acquisition?.consecutiveErrors ?? 0) + 1
+            },
+            error: error.message
+          });
+          break;
+        }
+        await Promise.resolve();
+      }
+    })().finally(() => {
+      this.continuousLoopPromise = null;
+      if (!this.continuousEnabled && this.state.acquisition.mode === "continuous") {
+        this.updateState({
+          acquisition: {
+            ...this.state.acquisition,
+            mode: "idle"
+          }
+        });
+      }
+    });
+
+    return this.continuousLoopPromise;
+  }
+
+  async singleScan() {
+    if (!this.state.capabilities?.scan) {
+      throw new Error("Firmware does not support scan command");
+    }
+    await this.ensureAcquisitionIdle();
+    return this.enqueue(async () => {
+      const trace = await this.protocol.scanTrace(this.state.sweep);
+      const now = Date.now();
+      this.updateState({
+        traceFrame: {
+          ...trace,
+          timestamp: now
+        },
+        acquisition: {
+          ...this.state.acquisition,
+          mode: "idle",
+          scansCompleted: (this.state.acquisition?.scansCompleted ?? 0) + 1,
+          consecutiveErrors: 0,
+          lastScanAt: now
+        },
+        error: null
+      });
+    });
+  }
+
+  async readDataBufferTrace() {
+    if (this.state.connection !== "connected") {
+      throw new Error("Device is not connected");
+    }
+    if (!this.state.capabilities?.data) {
+      throw new Error("Firmware does not support data command");
+    }
+    if (this.state.acquisition.mode === "continuous") {
+      throw new Error("Stop Sweep to run data 0 diagnostics");
+    }
+    return this.enqueue(async () => {
+      const trace = await this.protocol.readDataTrace(this.state.sweep);
+      const now = Date.now();
+      this.updateState({
+        traceFrame: {
+          ...trace,
+          timestamp: now
+        },
+        error: null
+      });
+      return trace;
+    });
+  }
+
   async setSweepConfig(sweep) {
+    await this.ensureAcquisitionIdle();
     return this.enqueue(async () => {
       const applied = await this.protocol.setSweepConfig(sweep);
       this.updateState({ sweep: applied });
@@ -314,6 +509,7 @@ export class DeviceSession {
   }
 
   async runCalibrationStep(step) {
+    await this.ensureAcquisitionIdle();
     return this.enqueue(async () => {
       await this.protocol.runCalibrationStep(step);
       const status = await this.waitForCalibrationStep(step);
@@ -330,6 +526,7 @@ export class DeviceSession {
   }
 
   async saveCalibration(slot) {
+    await this.ensureAcquisitionIdle();
     return this.enqueue(async () => {
       await this.protocol.saveCal(slot);
       const sweep = await this.protocol.getSweepConfigFromFrequencies() ?? await this.protocol.getSweepConfig();
@@ -348,9 +545,20 @@ export class DeviceSession {
   }
 
   async recallCalibration(slot) {
+    await this.ensureAcquisitionIdle();
     return this.enqueue(async () => {
       await this.protocol.recallCal(slot);
       const sweep = await this.protocol.getSweepConfigFromFrequencies() ?? await this.protocol.getSweepConfig();
+      let edelayPs = this.state.display?.edelayPs ?? 0;
+      if (this.state.capabilities?.edelay) {
+        try {
+          const fromDevice = await this.protocol.getElectricalDelay();
+          if (Number.isFinite(fromDevice)) {
+            edelayPs = Math.round(fromDevice);
+          }
+        } catch {
+        }
+      }
       const status = await this.readCalibrationStatus();
       this.updateState({
         calibration: {
@@ -361,11 +569,17 @@ export class DeviceSession {
           terms: status?.terms ?? this.state.calibration.terms
         }
       });
-      this.updateState({ sweep });
+      this.updateState({
+        sweep,
+        display: {
+          edelayPs: Math.round(Number(edelayPs) || 0)
+        }
+      });
     });
   }
 
   async clearCalibration() {
+    await this.ensureAcquisitionIdle();
     return this.enqueue(async () => {
       await this.protocol.clearCal();
       const status = await this.readCalibrationStatus();
@@ -399,6 +613,7 @@ export class DeviceSession {
   }
 
   async setElectricalDelay(delayPs) {
+    await this.ensureAcquisitionIdle();
     return this.enqueue(async () => {
       await this.protocol.setElectricalDelay(delayPs);
       this.updateState({ display: { edelayPs: delayPs } });
@@ -406,7 +621,8 @@ export class DeviceSession {
   }
 
   async captureScreenshot() {
-    return this.runWithPollingPaused(async () => this.enqueue(async () => {
+    await this.ensureAcquisitionIdle();
+    return this.enqueue(async () => {
       try {
         const capture = await this.protocol.captureScreenshot();
         this.updateState({ captureDiagnostics: capture.diagnostics });
@@ -415,39 +631,12 @@ export class DeviceSession {
         this.updateState({ captureDiagnostics: this.protocol.getLastCaptureDiagnostics() });
         throw error;
       }
-    }));
-  }
-
-  async pauseAcquisition() {
-    return this.enqueue(async () => {
-      await this.protocol.pauseDevice();
-      this.updateState({ acquisitionPaused: true });
-    });
-  }
-
-  async resumeAcquisition() {
-    return this.enqueue(async () => {
-      await this.protocol.resumeDevice();
-      this.updateState({ acquisitionPaused: false });
     });
   }
 
   async runRawCommand(command, timeoutMs) {
-    return this.runWithPollingPaused(async () => this.enqueue(async () => this.protocol.exec(command, timeoutMs)));
-  }
-
-  async runWithPollingPaused(action) {
-    const shouldResume = this.pollingEnabled;
-    if (shouldResume) {
-      this.stopPolling();
-    }
-    try {
-      return await action();
-    } finally {
-      if (shouldResume && this.state.connection === "connected") {
-        this.startPolling();
-      }
-    }
+    await this.ensureAcquisitionIdle();
+    return this.enqueue(async () => this.protocol.exec(command, timeoutMs));
   }
 
   async readCalibrationStatus() {
@@ -468,16 +657,16 @@ export class DeviceSession {
 
   setBackgroundPollingSuppressed(suppressed) {
     const next = Boolean(suppressed);
-    if (next === this.state.backgroundPollingSuppressed) {
+    if (next === Boolean(this.state.backgroundPollingSuppressed)) {
       return;
     }
     this.updateState({ backgroundPollingSuppressed: next });
     if (next) {
-      this.stopPolling();
+      this.stopMetadataSync();
       return;
     }
     if (this.state.connection === "connected") {
-      this.startPolling();
+      this.startMetadataSync();
     }
   }
 }

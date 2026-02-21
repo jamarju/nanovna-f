@@ -297,6 +297,10 @@ button.active {
   backdrop-filter: blur(3px);
 }
 
+.card.is-disabled {
+  opacity: 0.72;
+}
+
 .card h2 {
   margin: 0 0 0.42rem;
   font-size: 0.84rem;
@@ -450,30 +454,45 @@ select {
   width: 100%;
 }
 
-#connect-toggle {
-  width: 100%;
-  margin-bottom: 0.25rem;
+.session-row {
+  margin-bottom: 0.2rem;
 }
 
-#single-scan-btn,
+#connect-toggle,
 #shot-btn,
+#single-scan-btn,
+#acq-toggle,
 #cal-clear {
   width: 100%;
 }
 
-#single-scan-btn {
-  margin-top: 0;
+#connect-toggle,
+#shot-btn {
+  margin: 0;
 }
 
-#shot-btn {
-  margin-top: 0.25rem;
+.scan-row {
+  margin-top: 0.3rem;
+}
+
+.scan-summary-grid {
+  margin-top: 0.34rem;
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 0;
+}
+
+.scan-summary-grid .kv {
+  margin: 0;
+  padding: 0.12rem 0;
+  border-bottom: 1px solid rgba(122, 199, 255, 0.12);
+}
+
+.scan-summary-grid .kv:last-child {
+  border-bottom: 0;
 }
 
 #cal-clear {
-  margin-bottom: 0.3rem;
-}
-
-#cal-capture-note {
   margin-bottom: 0.3rem;
 }
 

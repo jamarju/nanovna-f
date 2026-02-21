@@ -30,9 +30,10 @@ const CALIBRATION_STEP_HINTS = {
 const CALIBRATION_CAPTURE_STEPS = ["open", "short", "load", "isoln", "thru"];
 const CALIBRATION_HELP_TEXT = [
   "Calibration quick guide:",
+  "- Reset calibration data before starting a new calibration workflow.",
   "- Set sweep start/stop/points first, then calibrate.",
-  "- Set electrical delay before calibration and keep it the same while measuring.",
-  "- If unsure, start with delay = 0 ps, then recalibrate if you change it.",
+  "- Typical workflow: calibrate at delay = 0 ps with standards connected directly.",
+  "- After calibration, set electrical delay to compensate cable/reference-plane shift.",
   "",
   "1-port (antenna/S11 on PORT 1):",
   "- Connect standards to PORT 1 (TX/S11).",
@@ -49,10 +50,12 @@ const CALIBRATION_HELP_TEXT = [
   "- If you use THRU/ISOLN, capture them before DONE.",
   "",
   "Important notes:",
-  "- If you calibrate with delay=190 ps, keep 190 ps while measuring.",
-  "- Changing delay after calibration shifts phase and can move O/S/L points.",
+  "- Delay is saved with each calibration slot and restored on recall.",
+  "- Changing delay changes phase reference and can move apparent O/S/L points.",
   "- If sweep range or point count changes, recalibrate for best accuracy."
 ].join("\n");
+const EDELAY_HELP_TEXT = "Saved with calibration slots. Set after calibration to compensate extra transmission-line length (reference-plane shift).";
+const SCAN_ENGINE_NOTE = "Device trace display is paused; this app acquires fresh data with explicit scan commands.";
 
 const CHART_TYPES = [
   { id: "swr", label: "SWR" },
@@ -443,6 +446,8 @@ export class NanoVnaApp extends HTMLElement {
     this.commCarry = { tx: "", rx: "" };
     this.hoverIndex = null;
     this.captureBusy = false;
+    this.singleScanBusy = false;
+    this.recallBusySlot = null;
     this.calibrationBusyStep = null;
     this.debugMode = false;
     this.data0Rows = [];
@@ -520,48 +525,23 @@ export class NanoVnaApp extends HTMLElement {
           <aside class="left-panel">
             <article class="card">
               <h2>Session</h2>
-              <button id="connect-toggle">Connect</button>
-              <div class="row row-actions">
-                <button id="acq-toggle" class="secondary">Sweep</button>
-                <button id="single-scan-btn" class="secondary">Single</button>
+              <div class="row row-actions session-row">
+                <button id="connect-toggle">Connect</button>
+                <button id="shot-btn" class="secondary">Capture PNG</button>
               </div>
-              <button id="shot-btn" class="secondary">Capture PNG</button>
+              <p class="muted">${SCAN_ENGINE_NOTE}</p>
             </article>
 
-            <article class="card">
-              <h2>Sweep</h2>
-              <div class="row form-row">
-                <label>Start (Hz)<input id="sweep-start" type="number" min="1" step="1000"></label>
-                <label>End (Hz)<input id="sweep-stop" type="number" min="1" step="1000"></label>
-              </div>
-              <div class="row form-row sweep-apply-row">
-                <label>Points
-                  <select id="sweep-points">
-                    <option value="51">51</option>
-                    <option value="101">101</option>
-                    <option value="201">201</option>
-                    <option value="301">301</option>
-                  </select>
-                </label>
-                <button id="apply-sweep">Apply Sweep</button>
-              </div>
-              <p class="muted" id="sweep-summary"></p>
-            </article>
-
-            <article class="card">
-              <h2>Display</h2>
+            <article class="card" id="edelay-card">
+              <h2>Electrical Delay</h2>
               <div class="row form-row display-delay-row">
-                <label>Elec Delay (ps)<input id="edelay-ps" type="number" step="1" value="0"></label>
+                <label>Delay (ps)<input id="edelay-ps" type="number" step="1" value="0"></label>
                 <button id="apply-edelay" class="secondary">Set Delay</button>
               </div>
-              <label class="checkbox-line"><input id="auto-markers" type="checkbox" checked /> Auto marker (min SWR)</label>
-              <div class="row">
-                <button id="clear-markers" class="secondary">Clear User Markers</button>
-                <button id="reset-charts" class="secondary">Reset Charts</button>
-              </div>
+              <p class="muted">${EDELAY_HELP_TEXT}</p>
             </article>
 
-            <article class="card">
+            <article class="card" id="calibration-card">
               <h2 class="card-title-row">
                 <span>Calibration</span>
                 <span class="inline-help-wrap">
@@ -576,16 +556,51 @@ export class NanoVnaApp extends HTMLElement {
                   <span id="cal-help-tooltip" class="inline-help-tooltip" role="tooltip"></span>
                 </span>
               </h2>
-              <div id="cal-capture-controls">
-                <button id="cal-clear" class="danger">Reset Cal</button>
-                <div class="cal-buttons" id="cal-buttons"></div>
+              <div class="row form-row">
+                <label>Start (Hz)<input id="sweep-start" type="number" min="1" step="1000"></label>
+                <label>End (Hz)<input id="sweep-stop" type="number" min="1" step="1000"></label>
               </div>
-              <p class="muted" id="cal-capture-note" hidden>Stop Sweep to run OPEN/SHORT/LOAD/ISOLN/THRU/DONE.</p>
+              <div class="row form-row sweep-apply-row">
+                <label>Points
+                  <select id="sweep-points">
+                    <option value="51">51</option>
+                    <option value="101">101</option>
+                    <option value="201">201</option>
+                    <option value="301">301</option>
+                  </select>
+                </label>
+                <button id="apply-sweep">Set Sweep</button>
+              </div>
+              <p class="muted" id="sweep-summary"></p>
+              <button id="cal-clear" class="danger">Reset Cal</button>
+              <div class="cal-buttons" id="cal-buttons"></div>
               <p class="muted">Save slot</p>
               <div class="save-slot-buttons" id="save-slot-buttons"></div>
-              <p class="muted">Recall slot</p>
-              <div class="recall-buttons" id="recall-buttons"></div>
               <p class="muted" id="cal-status"></p>
+            </article>
+
+            <article class="card" id="recall-scan-card">
+              <h2>Recall + Scan</h2>
+              <p class="muted">Recall applies slot sweep/delay and runs a single scan.</p>
+              <div class="recall-buttons" id="recall-buttons"></div>
+              <div class="row row-actions scan-row">
+                <button id="single-scan-btn" class="secondary">Single Sweep</button>
+                <button id="acq-toggle" class="secondary">Start Continuous</button>
+              </div>
+              <div class="scan-summary-grid">
+                <div class="kv"><span>Start</span><strong id="scan-start-ro">-</strong></div>
+                <div class="kv"><span>Stop</span><strong id="scan-stop-ro">-</strong></div>
+                <div class="kv"><span>Points</span><strong id="scan-points-ro">-</strong></div>
+              </div>
+            </article>
+
+            <article class="card">
+              <h2>Chart Markers</h2>
+              <label class="checkbox-line"><input id="auto-markers" type="checkbox" checked /> Auto marker (min SWR)</label>
+              <div class="row">
+                <button id="clear-markers" class="secondary">Clear User Markers</button>
+                <button id="reset-charts" class="secondary">Reset Charts</button>
+              </div>
             </article>
 
             <article class="card">
@@ -609,18 +624,17 @@ export class NanoVnaApp extends HTMLElement {
 
             <article class="card diagnostics debug-only">
               <h2>Diagnostics</h2>
+              <label class="checkbox-line diag-toggle">
+                <input id="diag-poll-quiet" type="checkbox" />
+                Pause all activity (idle sync)
+              </label>
+              <p class="muted">Stops automatic sweep/cal/vbat/edelay background updates.</p>
               <div class="row diag-row">
                 <input id="diag-command" type="text" value="help" />
                 <button id="diag-run">Run</button>
                 <button id="diag-data0" class="secondary">Data 0</button>
                 <button id="diag-clear" class="secondary">Clear</button>
               </div>
-              <label class="checkbox-line diag-toggle">
-                <input id="diag-poll-quiet" type="checkbox" />
-                Pause all activity (idle sync)
-              </label>
-              <p class="muted">Stops automatic sweep/cal/vbat/edelay background updates.</p>
-              <p class="muted" id="diag-capabilities"></p>
               <pre id="diag-output" class="diag-output"></pre>
             </article>
           </aside>
@@ -1087,6 +1101,25 @@ export class NanoVnaApp extends HTMLElement {
     shot.textContent = this.captureBusy ? "Capturing..." : "Capture PNG";
   }
 
+  setSingleScanBusy(busy) {
+    this.singleScanBusy = Boolean(busy);
+    const button = this.$("#single-scan-btn");
+    if (button) {
+      button.classList.toggle("loading", this.singleScanBusy);
+      button.textContent = this.singleScanBusy ? "Sweeping..." : "Single Sweep";
+    }
+    this.applyCapabilityState();
+  }
+
+  setRecallBusy(slot = null) {
+    this.recallBusySlot = Number.isInteger(slot) ? slot : null;
+    for (const button of this.shadowRoot.querySelectorAll("#recall-buttons button[data-slot]")) {
+      const slotIndex = Number(button.dataset.slot);
+      button.classList.toggle("loading", this.recallBusySlot !== null && slotIndex === this.recallBusySlot);
+    }
+    this.applyCapabilityState();
+  }
+
   setCalibrationBusy(step = null) {
     this.calibrationBusyStep = step;
     this.applyCapabilityState();
@@ -1180,10 +1213,16 @@ export class NanoVnaApp extends HTMLElement {
     });
 
     this.$("#single-scan-btn").addEventListener("click", async () => {
+      if (this.singleScanBusy || this.recallBusySlot !== null) {
+        return;
+      }
+      this.setSingleScanBusy(true);
       try {
         await this.session.singleScan();
       } catch (error) {
         this.notifyError(error);
+      } finally {
+        this.setSingleScanBusy(false);
       }
     });
 
@@ -1395,16 +1434,35 @@ export class NanoVnaApp extends HTMLElement {
 
     this.$("#recall-buttons").addEventListener("click", async (event) => {
       const button = event.target.closest("button[data-slot]");
-      if (!button) {
+      if (!button || this.recallBusySlot !== null || this.singleScanBusy) {
         return;
       }
       const slot = Number(button.dataset.slot);
       this.profile.slot = slot;
       saveProfile(this.profile);
+      this.setRecallBusy(slot);
       try {
         await this.session.recallCalibration(slot);
+        const activeSweep = this.state?.sweep;
+        if (activeSweep) {
+          this.profile.sweep = {
+            startHz: activeSweep.startHz,
+            stopHz: activeSweep.stopHz,
+            points: activeSweep.points
+          };
+        }
+        const edelayPs = Math.round(Number(this.state?.display?.edelayPs));
+        if (Number.isFinite(edelayPs)) {
+          this.profile.edelayPs = edelayPs;
+        }
+        saveProfile(this.profile);
+        this.setSingleScanBusy(true);
+        await this.session.singleScan();
       } catch (error) {
         this.notifyError(error);
+      } finally {
+        this.setSingleScanBusy(false);
+        this.setRecallBusy(null);
       }
     });
 
@@ -1854,7 +1912,7 @@ export class NanoVnaApp extends HTMLElement {
     const acqScans = Number.isFinite(acquisition.scansCompleted) ? acquisition.scansCompleted : 0;
     this.$("#status-acq").textContent = `${acqMode} (${acqScans})`;
     this.$("#status-error").textContent = this.state.error ?? "";
-    this.$("#acq-toggle").textContent = acqMode === "continuous" ? "Stop" : "Sweep";
+    this.$("#acq-toggle").textContent = acqMode === "continuous" ? "Stop Continuous" : "Start Continuous";
     this.$("#connect-toggle").textContent = this.state.connection === "connected"
       ? "Disconnect"
       : this.state.connection === "connecting"
@@ -1874,6 +1932,9 @@ export class NanoVnaApp extends HTMLElement {
     this.syncControlInputsFromState();
 
     this.$("#sweep-summary").textContent = `${formatHz(this.state.sweep.startHz)} -> ${formatHz(this.state.sweep.stopHz)}, ${this.state.sweep.points} pts`;
+    this.$("#scan-start-ro").textContent = formatHz(this.state.sweep.startHz);
+    this.$("#scan-stop-ro").textContent = formatHz(this.state.sweep.stopHz);
+    this.$("#scan-points-ro").textContent = `${this.state.sweep.points}`;
 
     const cal = this.state.calibration;
     this.$("#cal-status").textContent = formatCalibrationSummary(cal);
@@ -1885,14 +1946,7 @@ export class NanoVnaApp extends HTMLElement {
       button.classList.toggle("done", done);
     }
 
-    const capabilities = Object.entries(this.state.capabilities ?? {})
-      .filter(([, enabled]) => enabled)
-      .map(([name]) => name)
-      .join(", ");
     this.$("#diag-poll-quiet").checked = Boolean(this.state.backgroundPollingSuppressed);
-    this.$("#diag-capabilities").textContent = capabilities
-      ? `Capabilities: ${capabilities}`
-      : "Capabilities: none detected yet";
 
     this.updateRecordStatus();
     this.applyCapabilityState();
@@ -1903,55 +1957,75 @@ export class NanoVnaApp extends HTMLElement {
     const connected = this.state.connection === "connected";
     const connecting = this.state.connection === "connecting";
     const continuous = this.state.acquisition?.mode === "continuous";
+    const scanAvailable = featureAvailable(this.state, "scan");
+    const captureAvailable = featureAvailable(this.state, "capture");
+    const sweepAvailable = featureAvailable(this.state, "sweep");
+    const edelayAvailable = featureAvailable(this.state, "edelay");
     const calAvailable = featureAvailable(this.state, "cal");
-    const gated = {
-      "#apply-sweep": featureAvailable(this.state, "sweep"),
-      "#single-scan-btn": featureAvailable(this.state, "scan"),
-      "#shot-btn": featureAvailable(this.state, "capture"),
-      "#apply-edelay": featureAvailable(this.state, "edelay"),
-      "#cal-clear": calAvailable,
-      "#diag-data0": featureAvailable(this.state, "data")
-    };
+    const saveAvailable = featureAvailable(this.state, "save");
+    const recallAvailable = featureAvailable(this.state, "recall");
+    const dataAvailable = featureAvailable(this.state, "data");
+    const scanBusy = continuous || this.singleScanBusy || this.recallBusySlot !== null;
+    const calibrationBlocked = scanBusy;
+    const sweepLockedByCalibration = Boolean(this.state.calibration?.active);
+    const sweepInputsLocked = !connected
+      || !sweepAvailable
+      || calibrationBlocked
+      || sweepLockedByCalibration
+      || Boolean(this.calibrationBusyStep);
 
-    for (const [selector, allowed] of Object.entries(gated)) {
-      const busyBlock = (selector === "#shot-btn" && this.captureBusy)
-        || (selector === "#shot-btn" && continuous)
-        || (selector === "#single-scan-btn" && continuous)
-        || (selector === "#cal-clear" && Boolean(this.calibrationBusyStep))
-        || (selector === "#cal-clear" && continuous)
-        || (selector === "#diag-data0" && continuous);
-      this.$(selector).disabled = !connected || !allowed || busyBlock;
+    const calibrationCard = this.$("#calibration-card");
+    if (calibrationCard) {
+      calibrationCard.classList.toggle("is-disabled", calibrationBlocked);
     }
 
-    this.$("#connect-toggle").disabled = connecting;
-    this.$("#acq-toggle").disabled = !connected || !featureAvailable(this.state, "scan");
-    this.$("#sweep-start").disabled = !connected || !featureAvailable(this.state, "sweep");
-    this.$("#sweep-stop").disabled = !connected || !featureAvailable(this.state, "sweep");
-    this.$("#sweep-points").disabled = !connected || !featureAvailable(this.state, "sweep");
-    this.$("#edelay-ps").disabled = !connected || !featureAvailable(this.state, "edelay");
-    this.$("#diag-run").disabled = !connected || continuous;
-    this.$("#diag-command").disabled = !connected || continuous;
+    this.$("#connect-toggle").disabled = connecting || this.captureBusy || this.singleScanBusy || this.recallBusySlot !== null;
+    this.$("#shot-btn").disabled = !connected || !captureAvailable || this.captureBusy || scanBusy;
+    this.$("#acq-toggle").disabled = !connected
+      || !scanAvailable
+      || this.captureBusy
+      || this.singleScanBusy
+      || this.recallBusySlot !== null;
+    this.$("#single-scan-btn").disabled = !connected
+      || !scanAvailable
+      || continuous
+      || this.captureBusy
+      || this.singleScanBusy
+      || this.recallBusySlot !== null;
+
+    this.$("#apply-edelay").disabled = !connected || !edelayAvailable || scanBusy;
+    this.$("#edelay-ps").disabled = !connected || !edelayAvailable || scanBusy;
+
+    this.$("#sweep-start").disabled = sweepInputsLocked;
+    this.$("#sweep-stop").disabled = sweepInputsLocked;
+    this.$("#sweep-points").disabled = sweepInputsLocked;
+    this.$("#apply-sweep").disabled = sweepInputsLocked;
+
+    this.$("#cal-clear").disabled = !connected
+      || !calAvailable
+      || calibrationBlocked
+      || Boolean(this.calibrationBusyStep);
 
     for (const button of this.shadowRoot.querySelectorAll("#cal-buttons button")) {
       const isBusy = this.calibrationBusyStep && button.dataset.step === this.calibrationBusyStep;
       button.classList.toggle("loading", Boolean(isBusy));
-      button.disabled = Boolean(this.calibrationBusyStep) || !connected || !calAvailable || continuous;
+      button.disabled = Boolean(this.calibrationBusyStep)
+        || !connected
+        || !calAvailable
+        || calibrationBlocked;
     }
     for (const button of this.shadowRoot.querySelectorAll("#save-slot-buttons button")) {
-      button.disabled = !connected || !featureAvailable(this.state, "save");
+      button.disabled = !connected || !saveAvailable || calibrationBlocked;
     }
     for (const button of this.shadowRoot.querySelectorAll("#recall-buttons button")) {
-      button.disabled = !connected || !featureAvailable(this.state, "recall");
+      const slotIndex = Number(button.dataset.slot);
+      button.classList.toggle("loading", this.recallBusySlot !== null && slotIndex === this.recallBusySlot);
+      button.disabled = !connected || !recallAvailable || scanBusy || this.captureBusy;
     }
 
-    const calCaptureControls = this.$("#cal-capture-controls");
-    if (calCaptureControls) {
-      calCaptureControls.hidden = continuous;
-    }
-    const calCaptureNote = this.$("#cal-capture-note");
-    if (calCaptureNote) {
-      calCaptureNote.hidden = !continuous;
-    }
+    this.$("#diag-run").disabled = !connected || scanBusy;
+    this.$("#diag-command").disabled = !connected || scanBusy;
+    this.$("#diag-data0").disabled = !connected || !dataAvailable || scanBusy;
 
     this.$("#record-save").disabled = !this.canSaveCurrentRecord();
     this.$("#record-live").disabled = false;
