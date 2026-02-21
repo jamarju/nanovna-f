@@ -3,7 +3,7 @@ import { Emitter } from "../lib/emitter.js";
 
 const DEFAULT_TIMEOUT_MS = 2000;
 const DEFAULT_IDLE_MS = 150;
-const PROMPT_PATTERN = /(^|\n)(ch>|shell>|nanovna>)[ ]?$/i;
+const PROMPT_PATTERN = /(^|[\r\n])(ch>|shell>|nanovna>)[ ]?$/i;
 const TEXT_ENCODER = new TextEncoder();
 const BINARY_PROMPT_PATTERNS = [
   encodeAscii("\r\nch> "),
@@ -83,37 +83,82 @@ function parseNumber(value, fallback = 0) {
   return Number.isFinite(n) ? n : fallback;
 }
 
-function parseComplexData(lines, config) {
-  const rows = lines
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .map((line) => line.split(/[\s,]+/).map((token) => Number(token)))
-    .filter((parts) => parts.length >= 2 && Number.isFinite(parts[0]) && Number.isFinite(parts[1]))
-    // Guard against occasional stray console integers being parsed as samples.
-    .filter((parts) => Math.abs(parts[0]) <= 4 && Math.abs(parts[1]) <= 4);
+function parseComplexSampleRows(lines, sourceLabel = "Response") {
+  const rows = [];
+  const errors = [];
 
-  const points = rows.length;
-  if (points === 0) {
-    return {
-      frequencies: [],
-      samples: []
-    };
+  for (const rawLine of lines) {
+    const line = String(rawLine ?? "").trim();
+    if (!line) {
+      continue;
+    }
+    if (/^usage:/i.test(line) || /sweep points exceeds range/i.test(line)) {
+      errors.push(line);
+      continue;
+    }
+    const tokens = line.split(/[\s,]+/);
+    if (tokens.length < 2) {
+      errors.push(line);
+      continue;
+    }
+    const re = Number(tokens[0]);
+    const im = Number(tokens[1]);
+    if (!Number.isFinite(re) || !Number.isFinite(im)) {
+      errors.push(line);
+      continue;
+    }
+    rows.push({ re, im });
   }
 
-  const frequencies = linearSpace(config.startHz, config.stopHz, points);
-  const samples = rows.map(([re, im]) => ({ re, im }));
+  if (errors.length > 0) {
+    throw new Error(`${sourceLabel} failed: ${errors[0]}`);
+  }
+  if (!rows.length) {
+    throw new Error(`${sourceLabel} returned no samples`);
+  }
+  return rows;
+}
+
+function parseScanData(lines, config) {
+  const points = Math.max(0, Math.round(Number(config?.points) || 0));
+  const rows = parseComplexSampleRows(lines, "Scan");
+  if (points > 0 && rows.length !== points) {
+    throw new Error(`Scan point mismatch: expected ${points}, received ${rows.length}`);
+  }
 
   return {
-    frequencies,
-    samples
+    frequencies: linearSpace(config.startHz, config.stopHz, rows.length),
+    samples: rows
+  };
+}
+
+function parseDataTrace(lines, config) {
+  const rows = parseComplexSampleRows(lines, "data 0");
+  const points = Math.max(0, Math.round(Number(config?.points) || 0));
+  if (points > 0 && rows.length !== points) {
+    throw new Error(`data 0 point mismatch: expected ${points}, received ${rows.length}`);
+  }
+
+  const startHz = Number(config?.startHz);
+  const stopHz = Number(config?.stopHz);
+  const hasSweepRange = Number.isFinite(startHz) && Number.isFinite(stopHz);
+
+  return {
+    frequencies: hasSweepRange
+      ? linearSpace(startHz, stopHz, rows.length)
+      : linearSpace(0, Math.max(0, rows.length - 1), rows.length),
+    samples: rows
   };
 }
 
 function parseCapabilities(lines) {
   const normalized = lines.join("\n").toLowerCase();
-  const has = (name) => normalized.includes(name);
+  const tokens = new Set(normalized.split(/[^a-z0-9_]+/).filter(Boolean));
+  const has = (name) => tokens.has(name);
   return {
-    sweep: has("sweep") || has("scan"),
+    sweep: has("sweep"),
+    scan: has("scan"),
+    scanBin: has("scan_bin"),
     data: has("data"),
     frequencies: has("frequencies"),
     capture: has("capture"),
@@ -123,7 +168,9 @@ function parseCapabilities(lines) {
     trace: has("trace"),
     marker: has("marker"),
     edelay: has("edelay"),
-    vbat: has("vbat")
+    vbat: has("vbat"),
+    pause: has("pause"),
+    resume: has("resume")
   };
 }
 
@@ -241,11 +288,6 @@ export class NanoVnaProtocol {
       return;
     }
 
-    if (this.pending.waitForResponseLine && this.hasTerminatedResponseLine(this.pending.buffer, this.pending.command)) {
-      this.finalizePending(true, "line");
-      return;
-    }
-
     if (this.pending.useIdleCompletion !== false) {
       this.armIdleTimer();
     }
@@ -352,15 +394,6 @@ export class NanoVnaProtocol {
       .filter((line) => line.trim() !== command.trim());
   }
 
-  hasTerminatedResponseLine(raw, command) {
-    const text = String(raw ?? "");
-    if (!/[\r\n]$/.test(text)) {
-      return false;
-    }
-    const lines = this.parseResponseLines(text, command);
-    return lines.length > 0;
-  }
-
   mergeBytes(chunks) {
     const total = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
     const out = new Uint8Array(total);
@@ -458,15 +491,13 @@ export class NanoVnaProtocol {
         timeoutMs: options,
         allowEmptyOnTimeout: false,
         idleMs: null,
-        waitForResponseLine: false,
-        useIdleCompletion: true
+        useIdleCompletion: false
       }
       : {
         timeoutMs: options.timeoutMs ?? this.timeoutMs,
         allowEmptyOnTimeout: options.allowEmptyOnTimeout ?? false,
         idleMs: Number.isFinite(options.idleMs) ? options.idleMs : null,
-        waitForResponseLine: options.waitForResponseLine ?? false,
-        useIdleCompletion: options.useIdleCompletion ?? !(options.waitForResponseLine ?? false)
+        useIdleCompletion: options.useIdleCompletion ?? false
       };
 
     return new Promise((resolve, reject) => {
@@ -476,7 +507,6 @@ export class NanoVnaProtocol {
         buffer: "",
         bytes: [],
         idleMs: cfg.idleMs,
-        waitForResponseLine: cfg.waitForResponseLine,
         useIdleCompletion: cfg.useIdleCompletion,
         resolve,
         reject,
@@ -485,8 +515,8 @@ export class NanoVnaProtocol {
           if (!this.pending) {
             return;
           }
-          if (this.pending.buffer.trim() || cfg.allowEmptyOnTimeout) {
-            this.finalizePending(true);
+          if (cfg.allowEmptyOnTimeout && !this.pending.buffer.trim()) {
+            this.finalizePending(true, "allow-empty-timeout");
           } else {
             this.finalizePending(false);
           }
@@ -649,8 +679,21 @@ export class NanoVnaProtocol {
   }
 
   async readTrace(config) {
-    const lines = await this.exec("data 0");
-    return parseComplexData(lines, config);
+    // Legacy alias kept for compatibility with older callers.
+    return this.scanTrace(config);
+  }
+
+  async scanTrace(config) {
+    const points = Math.round(config.points);
+    const start = Math.round(config.startHz);
+    const stop = Math.round(config.stopHz);
+    const lines = await this.exec(`scan ${start} ${stop} ${points} 2`);
+    return parseScanData(lines, { startHz: start, stopHz: stop, points });
+  }
+
+  async readDataTrace(config = {}) {
+    const lines = await this.exec("data 0", { timeoutMs: 8_000 });
+    return parseDataTrace(lines, config);
   }
 
   async readFrequencies() {
@@ -669,9 +712,7 @@ export class NanoVnaProtocol {
     const allowEmptyOnTimeout = options.allowEmptyOnTimeout ?? true;
     const lines = await this.exec("cal", {
       timeoutMs,
-      allowEmptyOnTimeout,
-      waitForResponseLine: true,
-      useIdleCompletion: false
+      allowEmptyOnTimeout
     });
     return parseCalibrationStatus(lines);
   }

@@ -1,0 +1,5 @@
+.DS_Store
+screenlog.0
+captures/
+scripts/captures/
+scripts/__pycache__/
